@@ -1,0 +1,14 @@
+line-length = 100
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501", "B008", "UP017"]   # B008 : Depends() en défaut (idiome FastAPI) ;
+                                     # UP017 : timezone.utc, cohérent avec tout le code
+
+[lint.per-file-ignores]
+# Les simulations sont du code de pilotage compact, pas du code applicatif :
+# imports après sys.path, instructions groupées, interpolation en pourcent.
+"tests/browser/*.py" = ["E401", "E402", "E701", "E702", "I001", "UP031", "W291"]
+"migrations/*" = ["E", "F", "I", "UP"]
+"tests/*" = ["B011"]

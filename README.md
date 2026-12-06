@@ -1,1030 +1,1044 @@
-# MarineData v27 — Python architecture (FastAPI)
+# MarineData v27 — Architecture Python (FastAPI)
 
-*English version. Version française : [README.fr.md](README.fr.md).*
-
-A marine-data visualisation tool: load bathymetry, currents, sediments,
-weather, waves, earthquakes, satellite radar, vessel traffic and solar
-geometry for any area on Earth, analyse them together, and export the result.
-
-Originally a single HTML file, now a client/server application: **FastAPI**
-backend, a database (**SQLite** by default, **PostgreSQL/PostGIS**-ready), and
-a Leaflet frontend that is functionally unchanged but wired to the API.
+Migration de l'application monofichier HTML vers une architecture client/serveur
+industrialisable : backend **FastAPI**, base de données (**SQLite** par défaut,
+**PostgreSQL/PostGIS**-ready), frontend Leaflet inchangé fonctionnellement mais
+branché sur l'API.
 
 ```
-Leaflet frontend (app/static/index.html)
+frontend Leaflet (app/static/index.html)
         ↕  REST /api/*
-FastAPI  ── CORS-bypass proxies + server-side cache (Nominatim, Overpass,
-             Open-Meteo, USGS, ERDDAP/ETOPO, HYCOM, Open Waters AIS)
-         ── persistence: projects, datasets, search history
-         ── server-side geo compute: marching-squares isobaths (vectorised numpy)
+FastAPI  ── proxys anti-CORS + cache serveur (Nominatim, Overpass, Open-Meteo,
+             USGS, ERDDAP/ETOPO, HYCOM)
+         ── persistance : projets, datasets, historique de recherche
+         ── calculs géo serveur : isobathes marching squares (numpy vectorisé)
         ↕  SQLAlchemy 2
-SQLite (default)  /  PostgreSQL + PostGIS (DATABASE_URL)
+SQLite (défaut)  /  PostgreSQL + PostGIS (DATABASE_URL)
 ```
 
-**Every data source is free and key-free.** That is a design constraint, not an
-accident: anyone can install this and have it working in five minutes, with no
-sign-up anywhere. A source that requires registration stays optional and is
-never needed for the tool to run.
+**Projets — schéma GeoJSON v3** : l'export/sauvegarde inclut désormais TOUTES
+les couches : vue (+ état ZEE), bathymétrie, courants, sédiments, nuages, T° air,
+**couche scalaire (T° eau/vagues) avec sa grille, sa source, sa date et son
+opacité**, et les **marqueurs** — le tout restauré à l'identique à l'import. À la
+sauvegarde, le serveur **analyse le GeoJSON** et stocke en colonnes un résumé
+interrogeable (`layers` JSON, `bbox`, `schema_version`) affiché dans la liste
+des projets (🗄️). Note : nouvelles colonnes → supprimer `data/marinedata.db`
+en dev.
 
-**Projects — GeoJSON schema v3.** Saving and exporting covers *all* layers:
-view (including the EEZ toggle), bathymetry, currents, sediments, clouds, air
-temperature, the **scalar layer (water temperature / waves) with its grid,
-source, date and opacity**, and **markers** — all restored identically on
-import. On save, the server **parses the GeoJSON** and stores a queryable
-summary in columns (`layers` JSON, `bbox`, `schema_version`), shown in the
-project list (🗄️).
+**Multi-utilisateur** : chaque compte possède ses projets, datasets et historique
+(FK `user_id`, isolation vérifiée par tests — accès croisé → 404). Mots de passe
+hachés PBKDF2-SHA256 (200k itérations, salt par utilisateur) ; sessions par token
+Bearer dont seul le SHA-256 est stocké en base. Le frontend affiche un écran de
+connexion/inscription et injecte le token automatiquement dans tous les appels
+`/api/*` ; un 401 rouvre l'écran de connexion. Les proxys et leur cache restent
+partagés entre utilisateurs (mutualisation des téléchargements ETOPO/nuages/séismes).
 
-**Multi-user.** Each account owns its own projects, datasets and history
-(`user_id` foreign keys, isolation covered by tests — cross-account access
-returns 404). Passwords are hashed with PBKDF2-SHA256 (200k iterations,
-per-user salt); sessions use Bearer tokens of which only the SHA-256 is
-stored. The frontend shows a sign-in screen and injects the token into every
-`/api/*` call; a 401 reopens it. Proxies and their cache stay shared across
-users, so ETOPO, cloud and earthquake downloads are fetched once for everyone.
+**Note migration** : le schéma a changé (colonnes `user_id`, `is_admin`) — en dev, supprimer
+`data/marinedata.db` avant relance ; en prod, passer par Alembic.
 
-**Migration note.** The schema has changed over time (`user_id`, `is_admin`
-columns). In development, delete `data/marinedata.db` before restarting; in
-production, go through Alembic (`python -m app.services.migrate`).
+## Sommaire
 
-## Contents
-
-- [Quick start](#quick-start)
+- [Démarrage rapide](#démarrage-rapide)
 - [API](#api)
-- [Project layout](#project-layout)
-- [Key-free data sources](#key-free-data-sources)
-- [Geographic coverage — what works where](#geographic-coverage--what-works-where)
-- [Security layers](#security-layers)
-- [Operations](#operations) — maintenance, administration
-- [Testing](#testing)
-- **[Roadmap](#roadmap)** — what comes next, and why
-- [Version history](#version-history)
+- [Arborescence](#arborescence)
+- [Données sans clé API](#données-sans-clé-api)
+- [Couverture géographique — ce qui marche où](#couverture-géographique--ce-qui-marche-où)
+- [Couches de sécurité](#couches-de-sécurité)
+- **[Feuille de route](#feuille-de-route)** — ce qui vient ensuite, et pourquoi
+- [Historique des versions](#historique-des-versions)
 
-## Quick start
+## Démarrage rapide
 
-### Terminal, no Docker (Windows / Linux / Raspberry Pi)
-
+### Terminal, sans Docker (Windows / Linux / Raspberry Pi)
 ```bash
-./start.sh               # Linux/macOS — creates the venv, installs, runs
-start.bat                # Windows — same (double-clickable)
+./start.sh               # Linux/macOS — crée le venv, installe, lance
+start.bat                # Windows — idem (double-clic possible)
 ```
-
-Or by hand:
-
+Ou manuellement :
 ```bash
 pip install -r requirements.txt
 python run.py                    # http://localhost:8000
-python run.py --https            # https://localhost:8443 (local certs)
-python run.py --host 0.0.0.0     # expose on the local network
+python run.py --https            # https://localhost:8443 (certs locaux)
+python run.py --host 0.0.0.0     # exposer sur le réseau local
 ```
+Docs API : `/docs` — Administration : `/admin`.
 
-API docs: `/docs` — Administration: `/admin`.
-
-### Docker + HTTPS (recommended for real deployments)
-
+### Docker + HTTPS (recommandé pour l'industrialisation)
 ```bash
-docker compose up --build     # https://localhost (self-signed certificate)
+docker compose up --build     # https://localhost (certificat auto-signé)
 ```
+Le stack lance **Caddy** en frontal TLS + l'API en réseau interne (jamais
+exposée directement). Deux modes :
 
-The stack runs **Caddy** as the TLS front end with the API on an internal
-network, never exposed directly. Two modes:
+- **Local / sans domaine** (défaut) : le dépôt embarque une CA locale et un
+  certificat serveur déjà générés dans `certs/` (SANs : localhost,
+  marinedata.local, 127.0.0.1, ::1 — validité 825 j, le max accepté par les
+  navigateurs). Pour un **cadenas vert sans aucun avertissement**, importer la
+  racine `certs/marinedata-ca.crt` dans Windows : double-clic → Installer le
+  certificat → Ordinateur local → « Autorités de certification racines de
+  confiance » (ou en admin : `certutil -addstore -f Root certs\marinedata-ca.crt`),
+  puis redémarrer le navigateur. Régénération : `./scripts/gen-local-cert.sh`
+  (Git Bash/WSL). ⚠️ Ces fichiers sont pour le dev local uniquement : ne jamais
+  les committer ni les réutiliser ailleurs (`certs/` est dans le .gitignore) ;
+  la clé CA signe tout ce que votre OS acceptera — à garder sur votre machine.
+- **Production avec domaine** : commenter la ligne `tls` du Caddyfile, puis dans `.env`, définir
+  `MARINEDATA_DOMAIN=marinedata.example.com` (DNS pointant sur la machine,
+  ports 80/443 ouverts). Caddy obtient et **renouvelle automatiquement** un
+  certificat Let's Encrypt. HTTP→HTTPS et HTTP/3 sont automatiques.
 
-- **Local, no domain** (default): the repository ships a local CA and a server
-  certificate, already generated under `certs/` (SANs: localhost,
-  marinedata.local, 127.0.0.1, ::1 — valid 825 days, the maximum browsers
-  accept). For a **green padlock with no warning**, import the root
-  `certs/marinedata-ca.crt` into Windows: double-click → Install certificate →
-  Local machine → "Trusted Root Certification Authorities" (or, as
-  administrator, `certutil -addstore -f Root certs\marinedata-ca.crt`), then
-  restart the browser. To regenerate: `./scripts/gen-local-cert.sh` (Git Bash
-  or WSL). ⚠️ These files are for local development only. Never commit them or
-  reuse them elsewhere (`certs/` is in `.gitignore`); that CA key signs
-  anything your OS will trust, so keep it on your own machine.
-- **Production with a domain**: comment out the `tls` line in the Caddyfile,
-  then set `MARINEDATA_DOMAIN=marinedata.example.com` in `.env` (DNS pointing
-  at the machine, ports 80 and 443 open). Caddy obtains and **renews
-  automatically** a Let's Encrypt certificate. HTTP→HTTPS and HTTP/3 come for
-  free.
+Derrière TLS, `MARINEDATA_HSTS=1` et `MARINEDATA_ALLOWED_HOSTS` sont déjà
+activés par le compose, et Caddy transmet l'IP réelle du client
+(`X-Forwarded-For`) pour que le rate limiting fonctionne.
 
-Behind TLS, `MARINEDATA_HSTS=1` and `MARINEDATA_ALLOWED_HOSTS` are already set
-by the compose file, and Caddy forwards the real client IP
-(`X-Forwarded-For`) so that rate limiting works.
+Le volume `marinedata_data` conserve la base SQLite et les fichiers uploadés ;
+`caddy_data` conserve les certificats (ne pas le supprimer : quotas Let's Encrypt).
+Pour PostgreSQL/PostGIS : décommenter le service `db` dans `docker-compose.yml`,
+la ligne `psycopg` dans `requirements.txt`, et la variable `DATABASE_URL`.
+Aucun changement de code nécessaire (SQLAlchemy).
 
-The `marinedata_data` volume holds the SQLite database and uploaded files;
-`caddy_data` holds the certificates — do not delete it, Let's Encrypt has
-issuance quotas. For PostgreSQL/PostGIS: uncomment the `db` service in
-`docker-compose.yml`, the `psycopg` line in `requirements.txt`, and the
-`DATABASE_URL` variable. No code change is needed, thanks to SQLAlchemy.
+## Ce qui change par rapport à la v1 (monofichier)
 
-### Optional environment variables
-
-| Variable | Effect |
+| Problème v1 | Solution v2 |
 |---|---|
-| `DATABASE_URL` | Switch to PostgreSQL/PostGIS |
-| `MARINEDATA_DATA_DIR` | Where the database and uploads live |
-| `MARINEDATA_ADMIN_USER` / `_PASSWORD` | Create or promote an admin account at startup |
-| `MARINEDATA_HSTS=1` | Send HSTS headers (only behind TLS) |
-| `MARINEDATA_ALLOWED_HOSTS` | Host-header allow-list |
-| `OPENWATERS_TOKEN` | Free AIS token; raises the per-request area from 100 to 400 square degrees |
-| `MARINEDATA_CONTACT` | URL or e-mail put in the `User-Agent`, which Open Waters requires |
-
-## What changed from v1 (the single file)
-
-| v1 problem | v2 solution |
-|---|---|
-| CORS on ETOPO/ERDDAP (`fetchAndSave` failed in some browsers) | `/api/proxy/etopo` — the **server** downloads and caches for 30 days |
-| HYCOM opened in a tab, failing silently | `/api/proxy/hycom` — NetCDF **streamed** through the server, with a clean filename |
-| Nominatim/Overpass/USGS/Open-Meteo called on every action | Proxies with a **database cache** (geocoding 24 h, earthquakes 5 min, clouds 30 min) |
-| Projects only as a local `.geojson` file | **Server-side CRUD** at `/api/projects` — ☁️ (save) and 🗄️ (open/delete) buttons in the UI; file export still available |
-| History in localStorage, lost when changing browser | Synchronised with `/api/history` (fire-and-forget writes, seeded at startup) |
-| Source files (ASC/CSV) lost after import | Archived automatically under `/api/datasets` with metadata (dimensions, extent) |
-| Marching squares on the JS main thread, slow on large grids | `POST /api/datasets/isobaths` — vectorised numpy, ready to wire in |
+| CORS sur ETOPO/ERDDAP (`fetchAndSave` échouait selon le navigateur) | `/api/proxy/etopo` — le **serveur** télécharge et met en cache 30 jours |
+| HYCOM ouvert dans un onglet, échec silencieux | `/api/proxy/hycom` — NetCDF **streamé** à travers le serveur, nom de fichier propre |
+| Nominatim/Overpass/USGS/Open-Meteo appelés à chaque fois | Proxys avec **cache en base** (géocodage 24 h, séismes 5 min, nuages 30 min) |
+| Projets uniquement en fichier `.geojson` local | **CRUD serveur** `/api/projects` — boutons ☁️ (sauvegarder) et 🗄️ (ouvrir/supprimer) dans l'UI, l'export fichier reste disponible |
+| Historique en localStorage, perdu au changement de navigateur | Synchronisé avec `/api/history` (écriture fire-and-forget, seed au démarrage) |
+| Fichiers sources (ASC/CSV) perdus après import | Archivés automatiquement dans `/api/datasets` avec métadonnées (dimensions, emprise) |
+| Marching squares JS main-thread, lent sur grandes grilles | Endpoint `POST /api/datasets/isobaths` — numpy vectorisé, prêt à brancher |
 
 ## API
 
-A summary is below; the full interactive documentation is served at `/docs`.
+Résumé ci-dessous ; la documentation interactive complète est servie sur `/docs`.
 
-| Method | Route | Purpose |
+| Méthode | Route | Rôle |
 |---|---|---|
-| GET | `/api/health` | Liveness probe (the only unauthenticated data route) |
-| POST | `/api/auth/register` · `/login` · `/logout` | Accounts and Bearer tokens (30 days) |
-| GET | `/api/auth/me` | Current user |
-| GET | `/api/geocode/search?q=` | Geocoding (Nominatim format, cached 24 h) |
-| POST | `/api/geocode/ports` | Ports and marinas from Overpass |
-| GET | `/api/proxy/clouds/{forecast\|archive}` | Open-Meteo cloud cover |
-| GET | `/api/proxy/earthquakes` | USGS FDSN earthquakes |
-| GET | `/api/proxy/etopo?s&n&w&e&stride` | ETOPO bathymetry (CSV, cached 30 days) |
-| GET | `/api/proxy/hycom?north&south&west&east&time&depth` | HYCOM currents (streamed NetCDF) |
-| GET | `/api/proxy/ais/vessels?south&north&west&east` | AIS vessel positions (enriched GeoJSON) |
-| GET | `/api/proxy/ais/track/{mmsi}` | One vessel's track, as GeoJSON |
-| GET | `/api/proxy/ais/stats` | AIS network status: stations, vessels, sources |
-| GET/POST | `/api/projects` | List / create-or-overwrite a project |
-| GET/DELETE | `/api/projects/{id}` | Load / delete |
-| POST/DELETE | `/api/projects/{id}/share` | Create / revoke a read-only link |
-| GET | `/api/shared/{token}` | Public read of a shared project (no authentication) |
-| GET/POST/DELETE | `/api/history` | Search history |
-| GET/POST/DELETE | `/api/datasets` (+ `/upload`, `/{id}/download`) | Source-file library |
-| POST | `/api/datasets/isobaths` | Server-side isobaths (numpy marching squares) |
-| GET | `/api/process/hycom-direct` | Downloads HYCOM server-side *and* converts it → currents on the map in one click |
-| GET | `/api/process/hycom-temp-direct` | Water temperature at a chosen depth |
-| GET | `/api/process/hycom-profile` | Vertical temperature/salinity profile of the water column at a point |
-| GET | `/api/process/waves-direct` | Wave height — forecast or archive, chosen automatically |
-| GET | `/api/process/sunshine-direct` | Observed sunshine, irradiance or cloud cover |
-| GET | `/api/process/sar-scenes` · `/sar-image` | Sentinel-1 scene search and rendering |
-| GET | `/api/process/sar-change` | Two-date composite of two Sentinel-1 scenes (change detection) |
-| POST | `/api/report/pdf` | Multi-page PDF report (one page per layer) |
+| GET | `/api/health` | Sonde de vie |
+| POST | `/api/auth/register` · `/login` · `/logout` | Comptes + tokens Bearer (30 j) |
+| GET | `/api/auth/me` | Utilisateur courant |
+| GET | `/api/geocode/search?q=` | Géocodage (format Nominatim, cache 24 h) |
+| POST | `/api/geocode/ports` | Ports/marinas Overpass |
+| GET | `/api/proxy/clouds/{forecast\|archive}` | Couverture nuageuse Open-Meteo |
+| GET | `/api/proxy/earthquakes` | Séismes USGS FDSN |
+| GET | `/api/proxy/etopo?s&n&w&e&stride` | Bathymétrie ETOPO (CSV, cache 30 j) |
+| GET | `/api/proxy/hycom?north&south&west&east&time&depth` | Courants HYCOM (NetCDF streamé) |
+| GET/POST | `/api/projects` | Liste / créer-écraser un projet |
+| GET/DELETE | `/api/projects/{id}` | Charger / supprimer |
+| GET/POST/DELETE | `/api/history` | Historique de recherche |
+| GET/POST/DELETE | `/api/datasets` (+ `/upload`, `/{id}/download`) | Bibliothèque de fichiers sources |
+| POST | `/api/datasets/isobaths` | Isobathes serveur (marching squares numpy) |
+| GET | `/api/process/hycom-direct` | Télécharge HYCOM côté serveur ET convertit → courants sur la carte en un clic |
+| GET | `/api/process/hycom-profile` | Profil vertical T°/salinité de la colonne d'eau en un point |
+| GET | `/api/process/sar-change` | Composite bi-date de deux scènes Sentinel-1 (détection de changement) |
+| POST/DELETE | `/api/projects/{id}/share` | Crée / révoque un lien de consultation en lecture seule |
+| GET | `/api/shared/{token}` | Lecture publique d'un projet partagé (sans authentification) |
 
-## Project layout
+## Arborescence
 
 ```
 marinedata/
-├── docker-compose.yml        # api (+ PostGIS, commented out)
+├── docker-compose.yml        # api (+ PostGIS commenté)
 ├── Dockerfile                # python:3.12-slim, uvicorn
-├── requirements.txt          # runtime dependencies
-├── requirements-dev.txt      # pytest, ruff, playwright
-├── run.py                    # dev launcher (reload)
-├── alembic.ini
-├── migrations/               # versioned schema migrations
+├── requirements.txt         # dépendances d'exécution
+├── requirements-dev.txt     # pytest, ruff, playwright
+├── run.py                    # lanceur dev (reload)
 ├── .env.example
-├── tests/
-│   ├── test_*.py             # 194 server-side tests
-│   └── browser/              # Playwright simulations + fixtures
 └── app/
-    ├── main.py               # FastAPI app, router and frontend mounting
-    ├── config.py             # source URLs, cache TTLs, paths
-    ├── database.py           # SQLAlchemy engine (SQLite/PostgreSQL)
-    ├── models.py             # Project, Dataset, SearchHistory, ProxyCache, User
+    ├── main.py               # app FastAPI, montage routers + frontend
+    ├── config.py             # URLs sources, TTL cache, chemins
+    ├── database.py           # engine SQLAlchemy (SQLite/PostgreSQL)
+    ├── models.py             # Project, Dataset, SearchHistory, ProxyCache
     ├── schemas.py            # Pydantic
     ├── routers/
-    │   ├── auth.py           # accounts, tokens
     │   ├── geocode.py        # Nominatim + Overpass
-    │   ├── proxy.py          # clouds, earthquakes, etopo, hycom, AIS
-    │   ├── process.py        # server-side download + conversion
-    │   ├── report.py         # PDF report
-    │   ├── projects.py       # project CRUD + share links
-    │   ├── history.py        # search history
-    │   ├── datasets.py       # uploads + server-side isobaths
-    │   └── admin.py          # read-only database browser
+    │   ├── proxy.py          # clouds, earthquakes, etopo, hycom
+    │   ├── projects.py       # CRUD projets
+    │   ├── history.py        # historique
+    │   └── datasets.py       # uploads + isobathes serveur
     ├── services/
-    │   ├── ais.py            # Open Waters AIS
-    │   ├── bbox.py           # extent and date validation
-    │   ├── cache.py          # key/value cache in the database
-    │   ├── isobaths.py       # vectorised numpy marching squares
-    │   ├── migrate.py        # Alembic upgrade at startup
-    │   ├── netcdf_convert.py # NetCDF/JSON → CSV conversion
-    │   ├── parsers.py         # ASC/CSV probing (metadata)
-    │   ├── quota.py          # per-user quotas, cache cap
-    │   ├── report_pdf.py     # matplotlib page rendering
-    │   └── sar.py            # Sentinel-1 via Planetary Computer
+    │   ├── cache.py          # cache clé/valeur en base
+    │   ├── isobaths.py       # marching squares numpy vectorisé
+    │   └── parsers.py        # probe ASC/CSV (métadonnées)
     └── static/
-        └── index.html        # the whole frontend
+        └── index.html        # frontend v1 adapté (6 appels externes → /api/*)
 ```
 
-## Key-free data sources
+## Courants HYCOM — chargement direct
 
-The **🌐 Key-free data** panel section. Every source here is open, free, and
-needs no API key or account:
+Le panneau contient un bouton **⤓ Charger les courants (zone affichée)** : le
+serveur télécharge le NetCDF HYCOM pour l'emprise à l'écran (date J-2,
+profondeur du champ), le convertit (longitudes renormalisées, cellules
+terrestres exclues, décimation) et les vecteurs s'affichent — plus aucun
+téléchargement/import manuel.
+Endpoint : `GET /api/process/hycom-direct`.
 
-| Layer | Source | Notes |
-|---|---|---|
-| Bathymetry | ETOPO / GEBCO via ERDDAP | Cached 30 days |
-| Currents | HYCOM `uv3z` | Downloaded and converted server-side for the visible area |
-| Water temperature | HYCOM `ts3z` | Date, time and depth chosen in dedicated selectors |
-| Vertical profile | HYCOM | Temperature and salinity down the water column at one point |
-| Wave height | NOAA WaveWatch III (ERDDAP PacIOOS) for forecasts, Open-Meteo Marine for the archive | The source is picked automatically from the date and reported in the legend |
-| Sunshine, irradiance, cloud cover | Open-Meteo | Archive back to 1940 |
-| Air temperature and clouds | Open-Meteo | ERA5 archive + 16-day forecast |
-| Earthquakes | USGS FDSN | Size = magnitude, colour = focal depth |
-| EEZ boundaries | Marine Regions WMS | Global static layer |
-| Satellite radar | Sentinel-1 via Microsoft Planetary Computer | RTC, falling back to GRD |
-| Vessels (AIS) | Open Waters AIS | Works with no token; a free token widens the area |
-| Sun geometry | computed locally | No network at all, any date, anywhere |
+La couche **température** (Open-Meteo, sélection jour+heure comme les nuages)
+est intégrée au frontend et passe par le proxy avec cache.
 
-Each layer has **its own date and time selectors** (and depth where it
-applies); raster layers share the opacity slider and the ✕ button.
+## Données sans clé API
 
-## Main features
+Section **🌐 Données sans clé API** du panneau — sources ouvertes, gratuites,
+sans clé ni quota bloquant (et mutualisées par le cache serveur) :
 
-### HYCOM currents — one-click load
+- **🌡 T° de l'eau en profondeur** : HYCOM `ts3z` téléchargé et converti côté
+  serveur pour la zone affichée, à la date, l'heure et la profondeur
+  choisies dans les sélecteurs dédiés (rendu en dégradé bleu→rouge avec
+  légende min/max). `GET /api/process/hycom-temp-direct`.
+- **🌊 Hauteur de vagues** : **NOAA WaveWatch III** (ERDDAP PacIOOS) — grille
+  complète 0,5° de la zone affichée, à la date/heure de ses sélecteurs (pas de
+  3 h, fenêtre ~aujourd'hui à J+7, couverture ±77,5°). Téléchargée et convertie
+  côté serveur, cache 30 min. `GET /api/process/waves-direct`.
+- **🗺 Frontières ZEE** : tuiles WMS Marine Regions (mondial, couche statique).
 
-The panel has a **⤓ Load currents (visible area)** button: the server downloads
-the HYCOM NetCDF for the on-screen extent, converts it (longitudes
-renormalised, land cells excluded, decimated), and the vectors appear. No
-manual download or import.
+Chaque donnée (courants, température de l'eau, vagues) possède **ses propres
+sélecteurs date/heure** (et profondeur le cas échéant), comme les nuages ; les
+couches raster partagent le curseur d'opacité et le bouton ✕.
 
-### 3D bathymetry view
+## Vue 3D de la bathymétrie
 
-The **🏔** toolbar button (bathymetry must be loaded) turns the **area
-currently visible on screen** — not the whole loaded grid — into a three.js
-terrain, decimated to 220×220 at most: mesh coloured by depth, raking light
-that reveals canyons and slopes, translucent water surface, true geographic
-proportions (cos lat). **Markers are planted in the relief** at their depth
-(pin, stem and label). Drag to orbit, scroll to zoom, a live **vertical
-exaggeration slider from ×5 to ×80**, and **📷 PNG export** of the view.
+Bouton **🏔** (barre d'outils, bathymétrie chargée requise) : la **zone
+actuellement visible à l'écran** (pas toute la grille chargée) devient
+un terrain 3D three.js (chargé à la demande depuis le CDN, décimé ≤ 220×220) —
+maillage coloré par profondeur, éclairage rasant qui révèle canyons et pentes,
+surface de l'eau translucide, proportions géographiques réelles (cos lat).
+Les **marqueurs sont plantés dans le relief** à leur profondeur (épingle + tige
++ étiquette). Contrôles : glisser = orbite, molette = zoom, curseur
+d'**exagération verticale ×5–×80** en direct, **📷 export PNG** de la vue.
 
-If a date is set in the Sun section, the scene is lit by the **real solar
-geometry** for that moment instead of an arbitrary source.
+## Rapport PDF & export image
 
-### PDF report and image export
+- **📷 Export PNG** (barre d'outils) : capture la carte avec toutes les couches,
+  y compris désormais la **couche scalaire** et les **marqueurs** (nom inclus),
+  plus la barre d'info et la légende.
+- **🖨 Rapport PDF** (panneau) : cocher les couches voulues — bathymétrie (**lignes isobathes étiquetées** en mètres,
+  découpées sur l'emprise du rapport),
+  **T° de l'eau** et **vagues** (cases séparées, chacune garde son dernier
+  chargement), sédimentologie (classes + légende, filtres respectés),
+  couverture nuageuse, courants, **séismes USGS** (taille = magnitude, couleur =
+  profondeur du foyer, échelle M3/M5/M7), **frontières ZEE** (WMS Marine Regions
+  récupéré par le serveur, toujours disponible), marqueurs, **SAR Sentinel-1** (la scène affichée, avec date et étirement dB), et **vue 3D** de la
+  bathymétrie (plot_surface **découpé sur l'emprise du rapport**, exagération du
+  curseur 3D, marqueurs plantés dans le relief) — grisées si aucune donnée, choisir **un fond
+  de carte par page** (OSM / Satellite / Sombre), générer. Le serveur assemble
+  les tuiles du fond (zoom auto, ≤ 42 tuiles/page ; repli en graticule si les
+  tuiles sont injoignables), projette la couche en Web Mercator par-dessus
+  (matplotlib : pcolormesh, quiver, points annotés), ajoute barre de couleurs,
+  titre, source, emprise et attribution, et renvoie un PDF multi-pages
+  (`POST /api/report/pdf`, 5/min, grilles décimées côté client à ≤ 220×220).
 
-- **📷 PNG export** (toolbar): captures the map with every layer, including the
-  scalar layer and the markers with their names, plus the info bar and legend.
-- **🖨 PDF report** (panel): tick the layers you want — bathymetry (**labelled
-  isobath lines** in metres, clipped to the report extent), water temperature
-  and waves (separate boxes, each keeping its own last load), sediments
-  (classes and legend, filters respected), cloud cover, currents, **USGS
-  earthquakes** (size = magnitude, colour = focal depth, M3/M5/M7 scale), **EEZ
-  boundaries**, markers, **Sentinel-1 SAR** (the displayed scene, with date and
-  dB stretch), **vessels (AIS)** (arrows oriented on their course, legend by
-  vessel type), **sunshine**, and the **3D view** of the bathymetry
-  (`plot_surface` clipped to the report extent, with the 3D slider's
-  exaggeration and markers planted in the relief). Boxes are greyed out when
-  there is no data. Pick **one basemap per page** (OSM / Satellite / Dark) and
-  generate.
+## Règle de mesure
 
-  The server assembles the basemap tiles (automatic zoom, at most 42 tiles per
-  page, falling back to a graticule if the tiles are unreachable), projects the
-  layer in Web Mercator on top (matplotlib: `pcolormesh`, `quiver`, annotated
-  points), adds a colour bar, title, source, extent and attribution, and
-  returns a multi-page PDF (`POST /api/report/pdf`, 5/min, grids decimated
-  client-side to 220×220 at most).
+Bouton **📏** : cliquez pour poser des points — chaque segment affiche sa
+**distance et son cap** en infobulle, le panneau flottant cumule la distance
+totale ; **▣ Fermer** transforme le tracé en polygone et calcule la **surface**
+(m²/ha/km², excès sphérique). Exclusif avec le mode marqueur, double-clic pour
+terminer, ✕ pour effacer.
 
-### Measuring tool
+## Marqueurs & effacement
 
-The **📏** button: click to drop points — each segment shows its **distance and
-bearing** in a tooltip, and the floating panel accumulates the total. **▣
-Close** turns the path into a polygon and computes its **area** (m²/ha/km²,
-spherical excess). Mutually exclusive with marker mode; double-click to finish,
-✕ to clear.
+- **📍 Marqueurs** : bouton 📍 (barre d'outils ou panneau) → mode pose ; chaque
+  clic sur la carte crée un point nommé (popup : nom, coordonnées, suppression).
+  Les marqueurs sont **inclus dans l'export/sauvegarde du projet** (features
+  `_type: marker`, restaurés à l'import) et exportables seuls en GeoJSON
+  standard (`marinedata_marqueurs.geojson`).
+- **🗑 Effacer les données** : bouton de la barre d'outils — retire toutes les
+  couches affichées (bathy, isobathes, courants, sédiments, météo, scalaires,
+  WMS) après confirmation. Les marqueurs sont conservés.
 
-### Markers and clearing
-
-- **📍 Markers**: the 📍 button (toolbar or panel) enters placement mode; each
-  click on the map creates a named point (popup: name, coordinates, delete).
-  Markers are **included in project export and save** (features with
-  `_type: marker`, restored on import) and can be exported on their own as
-  standard GeoJSON.
-- **🗑 Clear data**: removes every displayed layer (bathymetry, isobaths,
-  currents, sediments, weather, scalars, WMS, vessels, sun) after
-  confirmation. Markers are kept.
-
-### Bilingual interface, units and coordinates
-
-The interface exists in French and English, switched instantly by the `FR`/`EN`
-toolbar button or from the ⚙ Preferences card. The browser language is
-**detected on first visit**, and the choice is then remembered — including on
-the sign-in screen. 229 translation entries cover 98 % of visible text.
-
-| Quantity | Metric | Imperial |
-|---|---|---|
-| Depth, elevation | m | ft |
-| Distance | km | NM |
-| Area | km² | NM² |
-| Current speed | m/s | kt |
-| Temperature | °C | °F |
-
-Three coordinate formats: decimal degrees (`37.0512°N, 137.2834°E`), degrees
-minutes seconds (`37°03'04.3"N 137°17'00.2"E`), and UTM
-(`53S 703047E 4102991N`).
-
-### Guided start
-
-On first sign-in, a welcome card offers two ways in: **load the demo** — a
-synthetic dataset (bathymetry 90×110, currents, sediments, one marker) that
-lets you try the transect, 3D view, PDF report and multi-criteria analysis
-**without any network**, with a persistent yellow banner stating the data is
-synthetic — or a **six-step guided tour**. Both are bilingual and can be
-replayed at any time from the 🧭 button.
-
-### Vessel tracking (AIS)
-
-The `🚢 Vessels` layer shows marine traffic in near real time, from
-[Open Waters AIS](https://openwaters.io/ais/). The REST API **works without a
-token**: 100 square degrees per request and 120 requests per minute per
-address. A free personal token, obtained in one click with no account or
-e-mail, raises the limit to 400 square degrees — set it in `OPENWATERS_TOKEN`
-and the application picks it up on its own.
-
-| Element | Detail |
-|---|---|
-| Position | A triangle oriented on the course for a moving vessel, a dot for a stopped one |
-| Colour | ITU category: cargo, tanker, passenger, fishing, towing, service, pleasure, other |
-| Popup | Name, MMSI, type, speed, course, navigation status, position, age, **and the source of the datum** |
-| Track | A button in the popup — the last 24 hours (the API goes back up to 366 days) |
-| Legend | Count per category, opacity slider, attribution notice |
-
-Filters: maximum position age (15 min to 24 h), transmitter kind (vessels,
-search and rescue, aids to navigation, shore stations), and minimum speed.
-
-**The extent is clamped automatically.** The default map view is far beyond the
-100 square degrees allowed, so a single click would almost always have failed.
-The server **shrinks the extent around its centre** to the permitted size,
-says so in the response, and the client **draws the area actually queried as a
-dashed rectangle** — so the absence of vessels outside it cannot be mistaken
-for an absence of vessels altogether. The `clamp=0` parameter disables the
-shrinking and returns 422 with an explanation instead.
-
-**Limits worth knowing.** Free coverage is coastal: terrestrial AIS reaches 40
-to 80 km offshore, and the open ocean needs satellite AIS, which is paid
-everywhere. An empty offshore area does not mean there are no vessels.
-Positions coming from AISHub arrive about a minute late. Norway excludes
-fishing vessels under 15 m and pleasure craft under 45 m; Finland strips class
-B for privacy. Each position carries a `source` field that the licence requires
-be kept: it is shown in the popup, and the attribution returned by the API
-appears under the legend and in the PDF footer.
-
-### Sun: elevation, shadows, sunshine
-
-Two different questions, deliberately separated: **where the sun is above the
-horizon** (geometry — exact and computable anywhere) and **where it is actually
-visible** (weather — observed).
-
-**Solar geometry** is computed in the browser with the NOAA solar position
-algorithm: no request, no key, no date limit, and it works offline. Validated
-against reference positions across seven places and seasons, from Paris to
-Sydney and both poles; at the subsolar point the computation returns exactly
-90.000000°.
-
-**Elevation contours at a chosen step.** The set of points where the sun sits
-*h* degrees above the horizon is **exactly the circle of radius (90° − h)
-around the subsolar point**, so the contours are drawn analytically rather
-than by approximate contouring — verification measures an error of 10⁻¹³
-degrees.
-
-| Setting | Values |
-|---|---|
-| Contour step | 1°, 2°, **5°** (default), 10° |
-| Range drawn | −18° (astronomical night) to +85° |
-| Terminator | The 0° line, solid amber, always drawn whatever the step |
-| Below the horizon | Dashed blue lines, from civil dusk to astronomical night |
-| Shading | The area below the apparent horizon (−0.833°) is darkened; can be turned off |
-| Labels | Each contour's angle, placed near the centre of the view |
-
-**Shadows — to date a photo or verify a location.** The `🕳 Shadow` button puts
-the map in click mode. For the chosen point, at the section's date and time,
-the panel gives the sun's elevation and azimuth, **the azimuth of the cast
-shadow** and its length as a multiple of the object's height, then sunrise,
-sunset, civil dusk and the day's peak elevation. The shadow line is drawn on
-the map.
-
-This is shadow-based geolocation: in a photograph, the direction of a shadow
-and the solar azimuth are the same piece of information. Knowing the place, you
-derive the time; knowing the time, you verify the place. Polar cases are
-handled (`polar day`, `polar night` instead of a missing time), and below the
-horizon no shadow is invented.
-
-**Observed sunshine**, four Open-Meteo variables on a grid of the visible area:
-
-| Variable | Unit | What it says |
-|---|---|---|
-| `sunshine_duration` | min | Minutes of sunshine in the hour, in the WMO sense — direct normal irradiance above 120 W/m². **This is the measure of the sun actually being visible** |
-| `direct_normal_irradiance` | W/m² | Intensity of direct radiation, perpendicular to the sun |
-| `shortwave_radiation` | W/m² | Global radiation received on the horizontal |
-| `cloud_cover` | % | Cloudiness |
-
-The source switches automatically between forecast and the ERA5 archive, which
-goes back to 1940.
-
-### Multi-criteria analysis
-
-Pick target values across every loaded layer — depth, current speed, sediment
-type, water temperature, wave height — give each a weight, and get a
-probability heatmap per display tile. Uses a weighted overlay with Gaussian
-membership functions, so a criterion degrades smoothly rather than cutting off
-at a threshold.
-
-## Operations
-
-### Database maintenance
+## Maintenance de la base
 
 ```bash
-python scripts/reset_db.py            # status (deletes nothing)
-python scripts/reset_db.py --all      # wipe everything (accounts and uploads included)
-python scripts/reset_db.py --data     # wipe data, KEEP accounts
-python scripts/reset_db.py --cache    # proxy cache only
-python scripts/reset_db.py --sessions # sign everyone out
-python scripts/reset_db.py --table X  # one specific table
+python scripts/reset_db.py            # état (aucune suppression)
+python scripts/reset_db.py --all      # tout vider (comptes inclus + uploads)
+python scripts/reset_db.py --data     # vider les données, GARDER les comptes
+python scripts/reset_db.py --cache    # cache proxy uniquement
+python scripts/reset_db.py --sessions # déconnecter tout le monde
+python scripts/reset_db.py --table X  # une table précise
 ```
+Confirmation demandée (contourner avec `-y`). Sous Windows :
+`.\.venv\Scripts\python.exe scripts\reset_db.py --all`.
+Compatible SQLite et PostgreSQL (suppression enfants→parents pour les FK).
 
-Confirmation is requested; bypass it with `-y`. On Windows:
-`.\.venv\Scripts\python.exe scripts\reset_db.py --all`. Works on both SQLite
-and PostgreSQL (children deleted before parents, for foreign keys).
+## Administration
 
-### Administration
+Le **premier compte créé devient automatiquement administrateur** (loggé au
+démarrage). Alternative : définir `MARINEDATA_ADMIN_USER` /
+`MARINEDATA_ADMIN_PASSWORD` — le compte est créé ou promu au démarrage.
 
-The **first account created automatically becomes an administrator** (logged at
-startup). Alternatively, set `MARINEDATA_ADMIN_USER` and
-`MARINEDATA_ADMIN_PASSWORD` — the account is created or promoted at startup.
+Les admins voient un bouton 🛡️ dans la barre d'outils ouvrant **`/admin`** :
+navigateur des tables de la base (compteurs, contenu paginé, liste des
+utilisateurs). Lecture seule, et les secrets ne sortent jamais : hashs de mots
+de passe et de tokens tronqués, blobs (projets, cache) résumés par leur taille.
+API correspondante : `GET /api/admin/tables`, `/api/admin/tables/{nom}`,
+`/api/admin/stats` — 403 pour les non-admins.
 
-Administrators get a 🛡️ toolbar button opening **`/admin`**: a browser for the
-database tables (counts, paginated contents, user list). Read-only, and secrets
-never leave: password and token hashes are truncated, and blobs (projects,
-cache) are summarised by their size. The matching API is
-`GET /api/admin/tables`, `/api/admin/tables/{name}` and `/api/admin/stats` —
-403 for non-administrators.
+## Couches de sécurité
 
-## Geographic coverage — what works where
+| Couche | Implémentation |
+|---|---|
+| Anti-brute-force | Rate limiting par IP : login 5/min, register 3/min, uploads 20/min, geocode 60/min, proxys 120/min — réponse 429 + `Retry-After` |
+| Anti-énumération de comptes | PBKDF2 exécuté même pour un utilisateur inexistant (hash factice) → temps de réponse constant ; message d'erreur identique |
+| Mots de passe | PBKDF2-SHA256, 200k itérations, salt aléatoire par utilisateur, comparaison `hmac.compare_digest` |
+| Tokens | 32 octets aléatoires, seul le SHA-256 stocké en base, TTL 30 j, purge des sessions expirées au démarrage |
+| Headers HTTP | CSP stricte (CDN whitelistés), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, COOP ; HSTS opt-in (`MARINEDATA_HSTS=1` derrière TLS) |
+| Corps de requête | Limite globale 250 Mo configurable — Content-Length vérifié ET octets réellement reçus comptés (un client peut mentir) |
+| Uploads | Whitelist d'extensions (`.asc .csv .txt .xyz`), rejet des fichiers binaires (octet nul), taille max 200 Mo, noms de fichiers assainis |
+| Path traversal | Le téléchargement d'un dataset vérifie que le chemin résolu reste sous `data/uploads/` |
+| Host header injection | `TrustedHostMiddleware` opt-in via `MARINEDATA_ALLOWED_HOSTS` |
+| Injection SQL | Requêtes 100 % paramétrées via l'ORM SQLAlchemy |
+| Journalisation | Échecs de connexion loggés avec IP source |
+| Docker | Conteneur non-root (uid 10001), `--proxy-headers` pour l'IP réelle derrière reverse proxy |
 
-| Feature | Coverage | Limit |
+**En production** : placer l'app derrière un reverse proxy TLS (Caddy fait le
+HTTPS automatique en 3 lignes), activer `MARINEDATA_HSTS=1` et
+`MARINEDATA_ALLOWED_HOSTS`, et lancer uvicorn avec
+`--forwarded-allow-ips` pointant sur l'IP du proxy pour que le rate limiting
+voie les vraies IP clients. Pour du multi-instance, déplacer le rate limiting
+vers Redis (interface identique).
+
+## Couverture géographique — ce qui marche où
+
+| Fonction | Couverture | Limite |
+|----------|-----------|--------|
+| Bathymétrie ETOPO/GEBCO, isobathes, transect, vue 3D | **mondiale** | — |
+| Fond de carte, géocodage, ports, ZEE | **mondiale** | — |
+| Séismes USGS | **mondiale** | — |
+| Nuages, T° de l'air (Open-Meteo) | **mondiale** | archive ERA5 + prévision 16 j |
+| Marqueurs, règle, heatmap, multicritère, PDF, projets, partage | **mondiale** | calculs locaux sur les données chargées |
+| Courants, T° de l'eau, profil vertical (HYCOM) | océan mondial | **80°S à 90°N** ; pas de mers fermées (Caspienne) ; maille 1/12° (~8 km) : les très petites baies peuvent n'avoir aucune cellule marine |
+| Vagues (NOAA WaveWatch III) | océan mondial | **±77,5° de latitude**, et **prévision seulement** (≈ aujourd'hui → J+7), pas d'archive |
+| SAR Sentinel-1 | terres, côtes, routes maritimes | acquisition éparse en plein océan ; recherche dans **RTC puis repli automatique sur GRD** pour maximiser la couverture |
+| Toutes les cartes | jusqu'à ~85° de latitude | projection Web Mercator (limite commune à Leaflet et aux tuiles) |
+
+**Antiméridien (180°).** Une vue à cheval sur la ligne de changement de date
+(Fidji, détroit de Béring) n'est pas prise en charge : les requêtes renvoient un
+message explicite demandant de décaler la carte d'un côté ou de l'autre. Le
+support complet exigerait de découper chaque requête en deux et de recoudre les
+images.
+
+**Format des CSV.** Le parser de bathymétrie lit l'en-tête (`latitude,longitude`
+ou `longitude,latitude`) pour savoir quelle colonne est laquelle ; sans en-tête,
+il suit la convention `lat,lon` et ne l'inverse que si la première colonne ne
+peut pas être une latitude. Les grilles en longitudes 0-360 sont ramenées en
+-180..180.
+
+## Feuille de route
+
+Tenue à jour à chaque version. Trois critères de classement : ce qui **bloque
+ou menace** l'existant, ce qui **sert le plus d'utilisateurs** (l'outil vise
+un usage mondial), et ce qui **coûte peu pour ce qu'il rapporte**.
+
+### ⚠ Échéance datée — avant le 31 décembre 2026
+
+**Surveiller la couverture AIS.** aisstream.io ferme le 31 décembre 2026.
+Open Waters, la source retenue en v25, l'utilise encore comme amont : les
+positions que seul aisstream fournissait disparaîtront à cette date, et la
+couverture mondiale se réduira à l'instantané AISHub. Rien à coder pour
+l'instant, mais il faut mesurer la perte en janvier et, si elle est forte,
+décider entre contribuer un récepteur (clé RTL-SDR, ~25 €, qui ouvre aussi
+une clé AISHub) ou ajouter EuRIS pour les voies navigables européennes.
+
+### Priorité haute — lèvent une limite subie
+
+| Sujet | Pourquoi | Effort |
 |---|---|---|
-| ETOPO/GEBCO bathymetry, isobaths, transect, 3D view | **global** | — |
-| Basemap, geocoding, ports, EEZ | **global** | — |
-| USGS earthquakes | **global** | — |
-| Clouds, air temperature (Open-Meteo) | **global** | ERA5 archive + 16-day forecast |
-| Sunshine and irradiance (Open-Meteo) | **global** | archive back to 1940 |
-| Solar geometry, shadows, contours | **global, any date** | computed locally, no network |
-| Markers, measuring, heatmap, multi-criteria, PDF, projects, sharing | **global** | local computation on the loaded data |
-| Currents, water temperature, vertical profile (HYCOM) | world ocean | **80°S to 90°N**; no closed seas (Caspian); 1/12° mesh (~8 km), so very small bays may contain no marine cell |
-| Waves — forecast (NOAA WaveWatch III) | world ocean | **±77.5° of latitude**, roughly today to +7 days |
-| Waves — archive (Open-Meteo Marine) | world ocean | any past date, on a 12×12 point grid |
-| Sentinel-1 SAR | land, coasts, shipping routes | sparse acquisition in the open ocean; searches **RTC then falls back automatically to GRD** to maximise coverage |
-| Vessels (AIS) | coastal | terrestrial AIS reaches 40–80 km offshore; the open ocean needs paid satellite AIS |
-| All maps | up to about 85° of latitude | Web Mercator projection (a limit shared by Leaflet and the tiles) |
+| **Support de l'antiméridien** | Toute zone à cheval sur 180° est refusée : Fidji, Kamtchatka, Aléoutiennes, une partie de la Nouvelle-Zélande. Pour un outil qui « sert partout », c'est le trou géographique le plus visible. Demande de découper l'emprise en deux requêtes et de recoller les grilles | élevé |
+| **Isobathes côté serveur** | L'endpoint existe et n'est appelé par personne. Au-delà de 500 000 cellules, le calcul dans le navigateur fige l'interface. Le brancher est presque gratuit | faible |
+| **Messages interpolés traduits** | Les textes fixes sont traduits à 98 %, mais **63 messages construits par concaténation** restent en français (« Erreur HYCOM : … », « Composite bi-date … »). Les 13 déjà traités, dans les couches AIS et soleil, montrent la méthode : composer à partir de fragments traduits plutôt que d'une phrase entière | moyen |
+| **Statistiques de zone** | Profondeur moyenne, pente, surface par type de sédiment, nombre de navires — sur un polygone dessiné. Répond à la question que tout le monde pose après avoir chargé des données | moyen |
 
-**Antimeridian (180°).** A view straddling the date line (Fiji, the Bering
-Strait) is not supported: requests return an explicit message asking you to
-move the map to one side or the other. Full support would mean splitting every
-request in two and stitching the images back together. It is the highest item
-on the roadmap.
+### Priorité moyenne — valeur claire, pas urgent
 
-**CSV format.** The bathymetry parser reads the header
-(`latitude,longitude` or `longitude,latitude`) to know which column is which;
-with no header it follows the `lat,lon` convention and only swaps them if the
-first column cannot be a latitude. Grids in 0–360 longitudes are brought back
-to −180..180.
-
-## Security layers
-
-| Layer | Implementation |
+| Sujet | Détail |
 |---|---|
-| Authentication | Every data route requires a session. Only `/api/health` and read-only share links are public |
-| Anti-brute-force | Per-IP rate limiting: login 5/min, register 3/min, uploads 20/min, geocode 60/min, proxies 120/min — 429 with `Retry-After` |
-| Anti account enumeration | PBKDF2 is run even for a non-existent user (dummy hash), so response time is constant and the error message identical |
-| Passwords | PBKDF2-SHA256, 200k iterations, random per-user salt, compared with `hmac.compare_digest` |
-| Tokens | 32 random bytes, only the SHA-256 stored, 30-day TTL, expired sessions purged at startup |
-| HTTP headers | Strict CSP (CDNs allow-listed), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, COOP; HSTS opt-in via `MARINEDATA_HSTS=1` behind TLS |
-| Request body | Global 250 MB limit, configurable — `Content-Length` checked *and* bytes actually received counted, because a client can lie |
-| Uploads | Extension allow-list (`.asc .csv .txt .xyz`), binary files rejected (null byte), 200 MB maximum, filenames sanitised |
-| Path traversal | Dataset download verifies that the resolved path stays under `data/uploads/` |
-| Host-header injection | `TrustedHostMiddleware`, opt-in via `MARINEDATA_ALLOWED_HOSTS` |
-| SQL injection | Fully parameterised queries through the SQLAlchemy ORM |
-| Logging | Failed sign-ins logged with the source IP |
-| Docker | Non-root container (uid 10001), `--proxy-headers` for the real IP behind a reverse proxy |
+| **Détection de navires CFAR sur SAR** | Les points brillants en mer sont des coques. Un seuillage adaptatif les extrait ; recoupés avec l'AIS, les écarts désignent les navires qui n'émettent pas. C'est l'ajout le plus directement exploitable en investigation |
+| **Comparateur avant/après à curseur** | Deux dates SAR côte à côte, séparateur glissant. La détection de changement existe déjà ; il manque la lecture côte à côte |
+| **Import GPX et KML** | Traces et points depuis un GPS ou Google Earth. Pendant naturel de l'export GeoJSON déjà présent |
+| **Export SIG** | GeoTIFF pour les grilles, Shapefile ou GeoPackage pour les vecteurs, pour reprendre le travail dans QGIS |
+| **Superposition d'image géoréférencée** | Caler une carte scannée ou une capture sur la carte, par quatre points de calage |
+| **Zone de miroitement solaire** | Où le soleil se réfléchit sur l'eau dans l'axe du capteur — explique les taches blanches qui ruinent une image optique. La géométrie solaire est déjà là |
+| **Diagramme T-S** | Température contre salinité, pour identifier les masses d'eau. HYCOM fournit déjà les deux |
+| **Vitesse du son et portée sonar** | Formule de Mackenzie à partir de température, salinité et profondeur. Intéresse quiconque travaille à l'acoustique |
+| **Annotations riches et journal** | Marqueurs avec texte long, pièces jointes, horodatage, et un journal exportable — l'outil devient un carnet d'enquête et plus seulement un visualiseur |
+| **Export d'un dossier ZIP** | Rapport PDF, données brutes, GeoJSON et captures en une archive, pour transmettre un travail complet |
 
-**In production**: put the app behind a TLS reverse proxy (Caddy does automatic
-HTTPS in three lines), enable `MARINEDATA_HSTS=1` and
-`MARINEDATA_ALLOWED_HOSTS`, and run uvicorn with `--forwarded-allow-ips`
-pointing at the proxy's IP so that rate limiting sees real client addresses.
-For multiple instances, move rate limiting to Redis — the interface is
-identical.
+### Priorité basse — utile un jour
 
-## Testing
+- **Timelapse SAR** : animer une série de scènes sur plusieurs mois.
+- **Calculateur ROV** : autonomie, portée, consommation selon le courant.
+- **Mode terrain hors ligne** : service worker et cache des tuiles, pour un
+  usage en mer sans réseau.
+- **API d'ingestion** : déposer des données par requête plutôt que par
+  l'interface, pour alimenter l'outil depuis un script.
 
-```bash
-pip install -r requirements-dev.txt
-pytest -q                     # 194 server-side tests
-ruff check app tests
-```
+### Industrialisation
 
-Browser simulations drive the real interface in a headless Chromium. They have
-found defects no unit test could see: a layer missing from a restored project,
-a function shadowed by a namesake, night shading on the wrong side of the
-terminator.
-
-```bash
-cd tests/browser
-npm install                   # Leaflet and three.js served locally, no CDN
-playwright install chromium
-python3 sim_matrix.py         # every layer, project round-trip, all 14 PDF pages
-python3 sim_cross.py          # language, units, coordinates, cross-cutting clearing
-```
-
-| Script | Coverage |
+| Sujet | État |
 |---|---|
-| `sim_matrix.py` | Each layer, their coexistence, project round-trip, the 14-page PDF report, exports |
-| `sim_cross.py` | Language, units, coordinates, opacities, basemaps, zoom, individual clearing — with everything loaded |
-| `sim_full.py` | Baseline walkthrough |
-| `sim_heavy.py` | 3D view, PNG export, report |
-| `sim_mcda.py` | Multi-criteria analysis |
-| `sim_new.py` | Vertical profile, drift, sharing, animation, archived files |
-| `sim_ais.py` | Vessels, tracks, extent quotas |
-| `sim_sun.py` | Solar positions, contours, shadows, sunshine |
+| **Migrations de schéma (Alembic)** | ✅ fait en v23 |
+| **Intégration continue** | ✅ fait en v23 — ruff, pytest, et les tests d'interface |
+| **Quotas par utilisateur** | ✅ fait en v23 |
+| **Simulations navigateur dans le dépôt** | ✅ fait en v27 |
+| **PostGIS** | Basculer `DATABASE_URL` suffit pour les tables ; l'intérêt vient après, en migrant les grilles en rasters PostGIS pour interroger spatialement (profondeur en un point, navires dans un polygone) sans tout charger |
+| **Deuxième facteur (TOTP)** | Nécessaire si l'instance est exposée et héberge des données d'enquête |
+| **Frontend modulaire** | `index.html` fait 7 615 lignes et 369 ko. Encore tenable, mais la limite approche : extraire vers des modules ES avec Vite le jour où une modification devient risquée |
+| **WebSocket temps réel** | FastAPI le gère nativement. Utile pour un flux AIS continu plutôt que par requêtes — à reconsidérer une fois la situation AIS stabilisée en janvier |
 
-External APIs are intercepted and answered with synthetic datasets, so the
-tests are reproducible, fast, and consume no third-party quota. Each script
-prints `RÉSULTAT: n / n` and exits non-zero if anything broke.
+### Ce qui n'est pas prévu, et pourquoi
 
-The interface detects the browser language, so every walkthrough can be
-replayed in English:
-
-```bash
-MD_LOCALE=en-US MD_FORCE_LANG=en python3 sim_matrix.py
-```
-
-## Roadmap
-
-Kept up to date with each release. Three ranking criteria: what **blocks or
-threatens** what already exists, what **serves the most users** (the tool aims
-at worldwide use), and what **costs little for what it returns**.
-
-### ⚠ Dated deadline — before 31 December 2026
-
-**Watch the AIS coverage.** aisstream.io shuts down on 31 December 2026. Open
-Waters, the source adopted in v25, still uses it as an upstream: the positions
-that only aisstream supplied will disappear on that date, and global coverage
-will shrink to the AISHub snapshot. Nothing to write yet, but the loss needs
-measuring in January and, if it is severe, the choice is between contributing a
-receiver (an RTL-SDR dongle, around €25, which also earns an AISHub key) or
-adding EuRIS for European inland waterways.
-
-### High priority — these lift a limit we currently live with
-
-| Topic | Why | Effort |
-|---|---|---|
-| **Antimeridian support** | Any area straddling 180° is refused: Fiji, Kamchatka, the Aleutians, part of New Zealand. For a tool meant to "work everywhere", this is the most visible geographic hole. Requires splitting the extent into two requests and stitching the grids | high |
-| **Server-side isobaths** | The endpoint exists and nothing calls it. Past 500,000 cells the in-browser computation freezes the interface. Wiring it in is nearly free | low |
-| **Interpolated messages translated** | Fixed text is 98 % translated, but **63 messages built by concatenation** remain in French ("Erreur HYCOM : …", "Composite bi-date …"). The 13 already handled, in the AIS and sun layers, show the method: compose from translated fragments rather than translating a whole sentence | medium |
-| **Zone statistics** | Mean depth, slope, area per sediment type, vessel count — over a drawn polygon. It answers the question everybody asks after loading data | medium |
-
-### Medium priority — clear value, not urgent
-
-| Topic | Detail |
-|---|---|
-| **CFAR ship detection on SAR** | Bright points at sea are hulls. Adaptive thresholding extracts them; cross-referenced with AIS, the discrepancies point at vessels that are not transmitting. The single most directly usable addition for investigation work |
-| **Before/after slider** | Two SAR dates side by side with a sliding divider. Change detection already exists; what is missing is reading them side by side |
-| **GPX and KML import** | Tracks and waypoints from a GPS or Google Earth. The natural counterpart to the GeoJSON export already present |
-| **GIS export** | GeoTIFF for grids, Shapefile or GeoPackage for vectors, to carry the work on into QGIS |
-| **Georeferenced image overlay** | Pin a scanned chart or a screenshot onto the map using four control points |
-| **Sun glint zone** | Where the sun reflects off the water into the sensor's line of sight — it explains the white patches that ruin an optical image. The solar geometry is already there |
-| **T-S diagram** | Temperature against salinity, to identify water masses. HYCOM already supplies both |
-| **Sound speed and sonar range** | Mackenzie's formula from temperature, salinity and depth. Of interest to anyone working on acoustics |
-| **Rich annotations and a log** | Markers with long text, attachments and timestamps, plus an exportable log — the tool becomes an investigation notebook rather than only a viewer |
-| **ZIP dossier export** | PDF report, raw data, GeoJSON and screenshots in one archive, to hand over a complete piece of work |
-
-### Low priority — useful one day
-
-- **SAR timelapse**: animate a series of scenes across several months.
-- **ROV calculator**: endurance, range and consumption against the current.
-- **Offline field mode**: a service worker and tile cache, for use at sea with
-  no network.
-- **Ingestion API**: push data by request rather than through the interface, to
-  feed the tool from a script.
-
-### Engineering
-
-| Topic | State |
-|---|---|
-| **Schema migrations (Alembic)** | ✅ done in v23 |
-| **Continuous integration** | ✅ done in v23 — ruff, pytest, and the interface tests |
-| **Per-user quotas** | ✅ done in v23 |
-| **Browser simulations in the repository** | ✅ done in v27 |
-| **PostGIS** | Switching `DATABASE_URL` is enough for the tables; the real gain comes afterwards, migrating the grids to PostGIS rasters so they can be queried spatially (depth at a point, vessels inside a polygon) without loading everything |
-| **Second factor (TOTP)** | Needed if the instance is exposed and holds investigation data |
-| **Modular frontend** | `index.html` is 7,615 lines and 369 kB. Still manageable, but the limit is approaching: extract into ES modules with Vite the day a change becomes risky |
-| **Real-time WebSocket** | FastAPI handles it natively. Useful for a continuous AIS stream rather than polling — worth revisiting once the AIS situation settles in January |
-
-### What is deliberately not planned, and why
-
-- **Paid sources** (MarineTraffic, Datalastic, VesselFinder, Kpler): their
-  terms forbid exposing the data in a public-facing application, which is
-  incompatible with share links.
-- **Global Fishing Watch**: a remarkable dataset, but a non-commercial licence.
-  Conceivable as an optional layer, never as a default source.
-- **Mandatory API keys**: using only open sources is what makes this tool
-  installable by anyone in five minutes. A source that requires registration
-  stays optional and is never needed for it to run.
+- **Sources payantes** (MarineTraffic, Datalastic, VesselFinder, Kpler) :
+  leurs conditions interdisent d'exposer les données dans une application
+  publique, ce qui est incompatible avec les liens de partage.
+- **Global Fishing Watch** : jeu de données remarquable, mais licence non
+  commerciale. Envisageable en couche optionnelle, pas en source par défaut.
+- **Clés d'API obligatoires** : le choix de n'utiliser que des sources
+  ouvertes est ce qui rend l'outil installable par n'importe qui en cinq
+  minutes. Une source qui exige une inscription reste optionnelle, jamais
+  nécessaire au fonctionnement.
 
 ---
 
-# Version history
+# Historique des versions
 
-## v27 — exhaustive test campaign and three fixes
+## v27 — campagne de tests exhaustive et trois correctifs
 
-A systematic campaign over every feature and their combinations: 41 routes, 107
-actions triggerable from the interface, 14 report page types, all layers
-together and then one at a time. It turned up three real defects, one of them a
-security hole.
+Campagne systématique sur toutes les fonctionnalités et leurs combinaisons :
+41 routes, 107 actions déclenchables depuis l'interface, 14 types de page de
+rapport, toutes les couches ensemble puis une à une. Elle a sorti trois
+défauts réels, dont un de sécurité.
 
-### 🔒 An open relay to external services
+### 🔒 Relais ouvert vers les services externes
 
-`/api/proxy/*` and `/api/geocode/*` required **no account**: only rate limits
-protected them. An instance exposed on the internet therefore acted as an
-anonymous relay to ETOPO, HYCOM, USGS, Open-Meteo, Marine Regions and Open
-Waters AIS — at the expense of its administrator's quota, and under their
-address. Open Waters' anonymous quota of 120 requests per minute per address is
-shared by the whole instance: a handful of outside requests was enough to
-deprive legitimate users of the vessel layer.
+`/api/proxy/*` et `/api/geocode/*` n'exigeaient **aucun compte** : seules des
+limites de débit les protégeaient. Une instance exposée sur Internet servait
+donc de relais anonyme vers ETOPO, HYCOM, USGS, Open-Meteo, Marine Regions et
+Open Waters AIS — aux frais du quota de son administrateur, et sous son
+adresse. Le quota anonyme d'Open Waters, 120 requêtes par minute et par
+adresse, est partagé par toute l'instance : quelques requêtes extérieures
+suffisaient à priver les utilisateurs légitimes de la couche navires.
 
-Both routers now require a session, as `/api/process` already did. Read-only
-share links stay public, which is their whole purpose, and two tests check it
-in both directions.
+Les deux routeurs exigent désormais une session, comme `/api/process`
+l'exigeait déjà. Les liens de partage en lecture seule restent publics,
+c'est leur raison d'être, et deux tests le vérifient dans les deux sens.
 
-A side effect fixed along the way: the shared-view page used to pop up the
-sign-in screen, because a 401 on a secondary layer triggered the form. In a
-shared view there is no account to offer — the form no longer appears, and the
-layer in question is no longer even requested.
+Effet de bord corrigé dans la foulée : la page de consultation partagée
+faisait surgir l'écran de connexion, parce qu'un 401 sur une couche annexe
+déclenchait le formulaire. En consultation partagée il n'y a pas de compte à
+proposer — le formulaire ne s'affiche plus, et la couche concernée n'est
+même plus demandée.
 
-### 📅 Dates passed straight through to remote services
+### 📅 Dates transmises telles quelles aux services distants
 
-`hycom-direct`, `hycom-temp-direct` and `hycom-profile` did not validate the
-`time` parameter. A bad entry went off to HYCOM, which answered with a
-transport error: the user read **"service unreachable"** when the problem was
-their own date. All three now go through `check_instant()`, shared with the
-routes that already validated by hand, and answer 400 with the expected format.
-A date that is syntactically correct but does not exist
-(`2026-02-30T12:00:00Z`) is refused too.
+`hycom-direct`, `hycom-temp-direct` et `hycom-profile` ne validaient pas le
+paramètre `time`. Une saisie fautive partait vers HYCOM, qui répondait par
+une erreur de transport : l'utilisateur lisait **« service injoignable »**
+alors que le problème était sa propre date. Les trois routes passent
+maintenant par `check_instant()`, partagé avec les routes qui validaient
+déjà à la main, et répondent 400 avec le format attendu. Une date
+syntaxiquement correcte mais inexistante (`2026-02-30T12:00:00Z`) est
+également refusée.
 
-### 🧪 An authentication test that validated nothing
+### 🧪 Un test d'authentification qui validait dans le vide
 
-The test meant to verify that every route requires an account only walked
-`app.routes` flat. But `include_router` wraps routers in containers: the test
-saw **one route out of forty-one** and therefore passed without checking
-anything — which is precisely why the open relay had gone unnoticed. The walk
-is now recursive, and a guard fails if the route count collapses.
+Le test censé vérifier que toutes les routes exigent un compte ne parcourait
+que `app.routes` à plat. Or `include_router` enveloppe les routeurs dans des
+conteneurs : le test voyait **une route sur quarante et une** et passait donc
+sans rien contrôler — c'est d'ailleurs pour cela que le relais ouvert n'avait
+pas été repéré plus tôt. Le parcours est désormais récursif, et un garde-fou
+échoue si le compte de routes s'effondre.
 
-### Browser simulations ship with the repository
+### Les simulations navigateur sont livrées avec le dépôt
 
-They used to live outside the project; they are now in `tests/browser/` with
-their fixtures, a `package.json` and instructions. See
-[Testing](#testing) for the list.
+Elles vivaient hors du projet ; elles sont maintenant dans `tests/browser/`,
+avec leurs jeux de données, leur `package.json` et leur mode d'emploi.
 
-### What the campaign actually verifies
-
-Beyond "it renders":
-
-- **Coexistence** — the thirteen layers loaded together, then each cleared on
-  its own, checking that no other is affected.
-- **Project fidelity** — the complete state before saving is compared field by
-  field with the state after restoring.
-- **Display cleanliness** — no `[object Object]`, `NaN` or `undefined` in value
-  labels, with thirteen layers active and in both languages.
-- **Input robustness** — five invalid extents and four malformed dates against
-  every geographic route; none may answer 500 or leak a Python traceback.
-- **Report pages** — all fourteen types generated in a single PDF, and each
-  tested with no data to check the refusal message.
-
-Three false positives also cost time and are worth recording, because they say
-something about probe quality: one text scan was reading the contents of
-`<script>` tags, another mistook the help sentence "NaN values are ignored" for
-a display bug, and a third called `Object.keys()` on a `Set`.
-
-## v26 — sun, shadows, sunshine
-
-A `☀️ Sun` layer answering two questions that need separating: **where the sun
-is above the horizon** (geometry, exact and computable everywhere) and **where
-it is actually visible** (weather, observed). See
-[Sun: elevation, shadows, sunshine](#sun-elevation-shadows-sunshine) for what
-it does.
-
-Validated against reference positions across seven places and seasons, Paris to
-Sydney and both poles, with a maximum deviation of 1.04° — which comes from the
-rounding of the reference values, not from the algorithm: at the subsolar point
-the computation returns 90.000000°. The contours were checked at 10⁻¹³ degrees
-over 657 points spread across nine angles and four seasons.
-
-### Two defects found by looking at a screenshot
-
-| Symptom | Cause |
+| Script | Couverture |
 |---|---|
-| The night shading covered the **day** side instead of the night | The equation `sin(φ+ψ) = sin(h)/R` has two solutions; always taking `asin` put the terminator off the globe over half the circuit. The one falling in [−90°, +90°] is now selected |
-| No shading at all on equinox days | The declination passes through zero, the terminator follows the meridians and stops being a function of longitude. In that two-day window per year it is drawn at exactly zero elevation, which lifts the degeneracy for an invisible difference |
+| `sim_matrix.py` | chaque couche, leur coexistence, aller-retour de projet, rapport PDF des 14 pages, exports |
+| `sim_cross.py` | langue, unités, coordonnées, opacités, fonds, zoom, effacements individuels — avec tout chargé |
+| `sim_full.py` | parcours de base |
+| `sim_heavy.py` | vue 3D, export PNG, rapport |
+| `sim_mcda.py` | analyse multicritère |
+| `sim_new.py` | profil vertical, dérive, partage, animation, fichiers archivés |
+| `sim_ais.py` | navires, traces, quotas d'emprise |
+| `sim_sun.py` | positions solaires, isolignes, ombres, ensoleillement |
 
-Neither showed up in any numerical test — it took looking at a rendered image
-to see that the dark area was on the wrong side.
+Les API externes sont interceptées et remplacées par des jeux synthétiques :
+les tests sont reproductibles, rapides, et ne consomment aucun quota.
 
-### Verification
+### Ce que la campagne vérifie vraiment
+
+Au-delà du « ça s'affiche » :
+
+- **Coexistence** — les treize couches chargées ensemble, puis chacune
+  effacée isolément, en vérifiant qu'aucune autre n'est touchée.
+- **Fidélité du projet** — l'état complet avant sauvegarde est comparé champ
+  par champ à l'état après restauration.
+- **Propreté de l'affichage** — aucun `[object Object]`, `NaN` ou `undefined`
+  dans les libellés de valeurs, avec les treize couches actives et dans les
+  deux langues.
+- **Robustesse des entrées** — cinq emprises invalides et quatre dates
+  fautives contre chaque route géographique ; aucune ne doit répondre 500 ni
+  laisser fuir une trace Python.
+- **Pages de rapport** — les quatorze types générés en un seul PDF, et chacun
+  testé sans données pour vérifier le message de refus.
+
+### Vérification
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q                                  # 194 tests
+ruff check app tests
+cd tests/browser && npm install
+python3 sim_matrix.py && python3 sim_cross.py
+MD_LOCALE=en-US MD_FORCE_LANG=en python3 sim_matrix.py
+```
+
+---
+
+## Nouveautés de la v26 — soleil, ombres, ensoleillement
+
+Une couche `☀️ Soleil` répond à deux questions différentes qu'il faut
+distinguer : **où le soleil est-il au-dessus de l'horizon** (géométrie, exacte
+et calculable partout) et **où est-il réellement visible** (météo, observée).
+
+### Géométrie solaire — aucun réseau, n'importe quelle date
+
+Tout est calculé dans le navigateur par l'algorithme de position solaire de la
+NOAA : pas de requête, pas de clé, pas de limite de date, et cela fonctionne
+hors ligne. Validé contre des positions de référence sur sept lieux et
+saisons, Paris à Sydney et les deux pôles, avec un écart maximal de 1,04°
+— qui vient de l'arrondi des valeurs de référence, pas de l'algorithme : au
+point subsolaire, le calcul redonne 90,000000°.
+
+### Isolignes de hauteur solaire, au pas choisi
+
+L'ensemble des points où le soleil est à *h* degrés au-dessus de l'horizon est
+**exactement le cercle de rayon (90° − h) autour du point subsolaire**. Les
+isolignes sont donc tracées analytiquement, pas par contourage approché : la
+vérification mesure un écart de 10⁻¹³ degré sur 657 points répartis sur neuf
+angles et quatre saisons.
+
+| Réglage | Valeurs |
+|---|---|
+| Pas des isolignes | 1°, 2°, **5°** (défaut), 10° |
+| Plage tracée | −18° (nuit astronomique) à +85° |
+| Terminateur | ligne 0° en trait plein ambre, toujours tracée quel que soit le pas |
+| Sous l'horizon | traits pointillés bleutés, du crépuscule civil à la nuit astronomique |
+| Ombrage | la zone sous l'horizon apparent (−0,833°) est assombrie, désactivable |
+| Étiquettes | l'angle de chaque isoligne, placé près du centre de la vue |
+
+Le point subsolaire est marqué quand il est dans la vue, et la légende donne
+la hauteur et l'azimut au centre de la carte.
+
+### Ombres — pour dater une photo ou vérifier un lieu
+
+Le bouton `🕳 Ombre` met la carte en mode clic. Pour le point choisi, à la date
+et l'heure de la section, le panneau donne la hauteur et l'azimut du soleil,
+**l'azimut de l'ombre portée** et sa longueur en multiple de la hauteur de
+l'objet, puis lever, coucher, crépuscule civil et hauteur maximale du jour.
+Le trait d'ombre est dessiné sur la carte.
+
+C'est l'outil de géolocalisation par ombre : dans une photo, la direction
+d'une ombre et l'azimut solaire sont la même information. Connaissant le lieu,
+on déduit l'heure ; connaissant l'heure, on vérifie le lieu. Les cas polaires
+sont traités (`jour polaire`, `nuit polaire` au lieu d'une heure absente), et
+sous l'horizon aucune ombre n'est inventée.
+
+### Ensoleillement réel — Open-Meteo, sans clé
+
+Quatre variables, sur la grille de la zone affichée :
+
+| Variable | Unité | Ce qu'elle dit |
+|---|---|---|
+| `sunshine_duration` | min | minutes d'ensoleillement de l'heure, au sens de l'OMM — irradiance normale directe au-dessus de 120 W/m². **C'est la mesure du soleil effectivement visible** |
+| `direct_normal_irradiance` | W/m² | intensité du rayonnement direct, perpendiculairement au soleil |
+| `shortwave_radiation` | W/m² | rayonnement global reçu à l'horizontale |
+| `cloud_cover` | % | nébulosité |
+
+Bascule automatique entre prévision et archive ERA5 selon la date (l'archive
+remonte à 1940), source indiquée dans l'en-tête `X-Data-Source` et dans la
+légende, exactement comme la couche de vagues. La couche passe par le rendu
+scalaire habituel : légende, opacité, animation temporelle, analyse
+multicritère et page de rapport PDF.
+
+### Vue 3D éclairée par le vrai soleil
+
+Si une date est posée dans la section Soleil, la vue 3D de bathymétrie n'est
+plus éclairée par une source arbitraire mais par la géométrie solaire réelle
+de l'instant, au centre de la carte. Sous 10° de hauteur la lumière vire au
+chaud, sous l'horizon elle devient une lueur froide d'intensité réduite
+plutôt que le noir complet, qui rendrait la vue inutilisable. Sans date posée,
+l'éclairage rasant d'origine est conservé.
+
+### Deux défauts trouvés par la vérification visuelle
+
+| Symptôme | Cause |
+|---|---|
+| L'ombrage nocturne couvrait le **jour** au lieu de la nuit | l'équation `sin(φ+ψ) = sin(h)/R` a deux solutions ; prendre systématiquement `asin` plaçait le terminateur hors du globe sur la moitié du tour. On retient désormais celle qui tombe dans [−90°, +90°] |
+| Aucun ombrage les jours d'équinoxe | la déclinaison passe par zéro, le terminateur suit les méridiens et cesse d'être une fonction de la longitude. Dans cette fenêtre de deux jours par an, il est tracé à hauteur nulle exactement, ce qui lève la dégénérescence pour un écart invisible |
+
+Le premier n'apparaissait sur aucun test numérique — il a fallu regarder une
+capture d'écran pour voir que la zone sombre était du mauvais côté.
+
+### Point d'entrée ajouté
+
+`GET /api/process/sunshine-direct` — paramètres `south`, `north`, `west`,
+`east`, `time`, `variable` ; renvoie un CSV `lat,lon,value` et les en-têtes
+`X-Data-Source` et `X-Unit`. Réponses en cache une heure.
+
+### Vérification
 
 ```bash
 pytest -q                     # 130 tests
-python3 sim_sun.py            # 19 browser checks
+python3 sim_sun.py            # 19 vérifications navigateur
 ```
 
-The solar checks do not merely confirm that something renders: they compare
-computed positions against reference values, verify that every point of every
-contour really is at the stated elevation, that the shading outline sits on the
-terminator in all seasons, that the shadow azimuth is exactly opposite the
-sun's, and that sunrise and sunset at the equinox on the equator come back at
-6 h and 18 h.
+Les contrôles solaires ne se contentent pas de vérifier que « ça s'affiche » :
+ils comparent les positions calculées à des valeurs de référence, vérifient
+que chaque point de chaque isoligne est bien à la hauteur annoncée, que le
+contour d'ombrage est bien sur le terminateur à toutes les saisons, que
+l'azimut de l'ombre est exactement opposé à celui du soleil, et qu'au lever et
+au coucher à l'équinoxe sur l'équateur on retombe sur 6 h et 18 h.
 
-## v25 — vessel tracking (AIS)
+---
 
-A `🚢 Vessels` layer showing marine traffic in near real time, from Open Waters
-AIS. See [Vessel tracking (AIS)](#vessel-tracking-ais) for the detail.
+## Nouveautés de la v25 — suivi de navires (AIS)
 
-> **Why not aisstream.io** — the service closed its sign-ups and will be shut
-> down on 31 December 2026. Open Waters exposes a compatible endpoint, and is
-> the replacement route chosen here.
+Une couche `🚢 Navires` affiche le trafic maritime en temps quasi réel, dans la
+section « Données sans clé API ».
 
-### Test isolation fix
+### Source : Open Waters AIS
 
-A serious defect surfaced while writing the AIS tests: `tests/conftest.py` set
-its environment variables inside a *fixture*, so any test module importing
-`app.*` at the top of the file froze `app.config.DATA_DIR` on the **production
-database** before the fixture ran. The suite then created its accounts in the
-real database and failed on name collisions.
+[Open Waters AIS](https://openwaters.io/ais/) agrège les autorités côtières
+norvégienne et finlandaise, des récepteurs bénévoles et l'instantané mondial
+d'AISHub. Son API REST **fonctionne sans jeton** : 100 degrés carrés par
+requête et 120 requêtes par minute et par adresse.
 
-The environment is now set when `conftest.py` is imported, which pytest does
-before the test modules, and a guard test
-(`test_la_suite_ne_touche_pas_la_base_de_production`) checks on every run that
-the application points at a disposable directory.
-
-### Verification
+Un jeton personnel, gratuit et obtenu en un clic sans compte ni adresse e-mail,
+porte la limite à 400 degrés carrés. Il se renseigne par variable
+d'environnement, l'application le détecte seule :
 
 ```bash
-pytest -q                     # 119 tests
-python3 sim_ais.py            # 17 browser checks
+export OPENWATERS_TOKEN="votre-jeton"
 ```
 
-The AIS tests run their coroutines with `asyncio.run` rather than an async
-pytest plugin, and simulate the API with an `httpx.MockTransport`: no extra
-test dependency, and no network call.
+> **Pourquoi pas aisstream.io** — le service a fermé ses inscriptions et sera
+> arrêté le 31 décembre 2026. Open Waters expose un point d'accès compatible,
+> et c'est la route de remplacement retenue.
 
-## v24 — going international
+### Ce que la couche affiche
 
-### 🌐 Bilingual French/English interface
-
-See [Bilingual interface, units and coordinates](#bilingual-interface-units-and-coordinates)
-for what it covers. Technically, the French text serves as the translation key,
-so there is no markup to maintain in the HTML. A `WeakSet` records each node's
-original text the first time it is seen, which makes it possible to move back
-and forth between languages without ever losing the French.
-
-229 translation entries, 98 % of visible text. Only proper nouns (GEBCO, OSM)
-and coordinate-format examples are left as they are. Dates follow the chosen
-language (`fr-FR` or `en-GB`).
-
-### 🧭 Guided start on first launch
-
-See [Guided start](#guided-start). The welcome card appears once
-(`md_tour_done`) but stays reachable from the 🧭 button.
-
-### 🌊 Wave height archive — any date
-
-The wave layer used to be limited to NOAA WaveWatch III forecasts, a window of
-today to +7 days. It now accepts **any past date** through automatic source
-selection:
-
-| Date requested | Source used | `X-Data-Source` header |
-|---|---|---|
-| Yesterday and earlier | Open-Meteo Marine (reanalysis) | `open-meteo-archive` |
-| Today, forecasts | NOAA WW3 via ERDDAP PacIOOS | `noaa-ww3` |
-
-The archive is queried on a 12×12 point grid covering the displayed extent,
-then converted to the same CSV format as the other scalar layers — so legend,
-opacity, temporal animation, PDF report and multi-criteria analysis all work
-regardless of the source. The interface says which one answered, both in the
-confirmation message and in the legend. Both services are free and key-free.
-
-### Fixes shipped with v24
-
-| Symptom | Cause |
+| Élément | Détail |
 |---|---|
-| PNG export could be considered finished before the file was written | `canvas.toBlob` is asynchronous and `exportPNG` returned without waiting; the function now returns a promise |
-| Dates stayed in French whatever the language | The `fr-FR` locale was hard-coded in three places |
-| A second language switch lost the original French text | Node collection started over and memorised English as the original |
-| The newly added `fmtCoord` was shadowed by a namesake | Name collision, caught by the no-redefinition test; renamed `fmtLatLon` |
-| A local `var t` shadowed the translation function `t()` through hoisting | The same trap fixed in `T()` and in `fetchWaves` |
+| Position | triangle orienté sur la route pour un navire en mouvement, rond pour un navire à l'arrêt |
+| Couleur | catégorie ITU : cargo, pétrolier, passagers, pêche, remorquage, service, plaisance, autre |
+| Infobulle | nom, MMSI, type, vitesse, route, statut de navigation, position, ancienneté, **source de la donnée** |
+| Trace | bouton dans l'infobulle — trajet des 24 dernières heures (l'API remonte jusqu'à 366 jours) |
+| Légende | décompte par catégorie, curseur d'opacité, mention d'attribution |
 
-Two badly calibrated tests were fixed too: the sharing test was saving an empty
-project, so it validated a link that showed nothing, and the file-reload test
-picked a sediment file to verify that bathymetry had been restored.
+Filtres disponibles : ancienneté maximale de la position (15 min à 24 h),
+nature de l'émetteur (navires, secours, balises, stations côtières) et vitesse
+minimale. La couche s'ajoute au rapport PDF comme toutes les autres.
 
-## v23 — multi-user foundations
+### Emprise réduite automatiquement
 
-### Schema migrations (Alembic)
+La vue par défaut de la carte dépasse largement les 100 degrés carrés
+autorisés — un simple clic aurait donc presque toujours échoué. Le serveur
+**réduit l'emprise autour de son centre** jusqu'à la taille permise, le signale
+dans le message de retour, et le client **dessine en pointillés la zone
+réellement interrogée** : l'absence de navires en dehors de ce rectangle ne
+peut pas passer pour une absence de navires tout court.
 
-No more "delete `data/marinedata.db`". At startup the application brings the
-database up to the latest schema. Three cases are handled:
+Le paramètre `clamp=0` désactive la réduction et fait répondre 422 avec une
+explication, ce qui sert aux tests et aux appels programmatiques.
 
-- no database → full creation;
-- database already tracked → missing migrations applied;
-- **database created before Alembic** → adopted automatically (stamped at the
-  initial revision), with no data loss.
+### Limites à connaître
 
-After changing a model:
+- **La couverture gratuite est côtière.** L'AIS terrestre porte à 40–80 km des
+  côtes ; le large demande de l'AIS satellite, qui est payant partout. Une zone
+  hauturière vide ne signifie pas qu'il n'y a pas de navires.
+- Les positions issues d'AISHub arrivent avec environ une minute de retard.
+- La Norvège exclut les pêcheurs de moins de 15 m et la plaisance de moins de
+  45 m ; la Finlande retire la classe B pour raisons de vie privée.
+- Chaque position porte un champ `source` que la licence impose de conserver :
+  il est affiché dans l'infobulle, et la mention d'attribution renvoyée par
+  l'API figure sous la légende et dans le pied de page du rapport PDF.
+
+### Points d'entrée ajoutés
+
+| Route | Rôle |
+|---|---|
+| `GET /api/proxy/ais/vessels` | positions de l'emprise, GeoJSON enrichi (`group`, `groups`, `bbox_used`, `clamped`) |
+| `GET /api/proxy/ais/track/{mmsi}` | trace d'un navire, GeoJSON |
+| `GET /api/proxy/ais/stats` | état du réseau : stations, navires, sources |
+
+Les réponses sont mises en cache côté serveur (1 min pour les positions,
+10 min pour les traces) : le quota de l'API est partagé par tous les
+utilisateurs d'une même instance.
+
+### Correctif d'isolation des tests
+
+Un défaut sérieux est apparu en écrivant les tests AIS : `tests/conftest.py`
+posait les variables d'environnement dans une *fixture*, donc tout module de
+test important `app.*` en tête de fichier figeait `app.config.DATA_DIR` sur la
+**base de production** avant que la fixture ne s'exécute. La suite créait alors
+ses comptes dans la vraie base et échouait sur des collisions de noms.
+
+L'environnement est désormais posé à l'import de `conftest.py`, que pytest
+charge avant les modules de test, et un test de garde
+(`test_la_suite_ne_touche_pas_la_base_de_production`) vérifie à chaque exécution
+que l'application pointe bien sur un dossier jetable.
+
+### Vérification
 
 ```bash
-python -m alembic revision --autogenerate -m "describe the change"
-python -m alembic upgrade head        # also applied at the next startup
+pip install -r requirements-dev.txt
+pytest -q                             # 119 tests
+ruff check app tests
+python3 sim_ais.py                    # 17 vérifications navigateur
 ```
 
-A test (`tests/test_migrations.py`) fails if a model changes without a matching
-migration — the guard that stops the drift from coming back.
+Les tests AIS lancent leurs coroutines avec `asyncio.run` plutôt qu'un plugin
+pytest asynchrone, et simulent l'API par un transport `httpx.MockTransport` :
+aucune dépendance de test supplémentaire, et aucun appel réseau.
 
-### Per-user quotas and automatic housekeeping
+---
 
-| Limit | Default | Environment variable |
+## Nouveautés de la v24 — ouverture internationale
+
+### 🌐 Interface bilingue français / anglais
+
+L'interface existe en deux langues, avec bascule instantanée par le bouton
+`FR`/`EN` de la barre d'outils ou par le menu *⚙ Préférences*.
+
+- **Détection automatique** au premier affichage : un navigateur configuré en
+  anglais ouvre l'application en anglais, sans aucune action. Le choix est
+  ensuite mémorisé (`localStorage`), y compris sur l'écran de connexion.
+- **229 entrées de traduction**, soit 98 % des textes visibles (titres de
+  sections, boutons, infobulles, options de menus, messages d'erreur, visite
+  guidée, aide sur les formats de fichiers). Ne restent en l'état que les noms
+  propres (GEBCO, OSM) et les exemples de format de coordonnées.
+- **Technique** : le texte français sert de clé de traduction, donc aucun
+  balisage à maintenir dans le HTML. Un `WeakSet` mémorise le texte d'origine
+  de chaque nœud à sa première rencontre, ce qui permet d'aller et venir entre
+  les langues sans jamais perdre le français.
+- Les dates suivent la langue choisie (`fr-FR` ou `en-GB`).
+
+### 📐 Unités métriques ou impériales
+
+| Grandeur | Métrique | Impérial |
 |---|---|---|
-| File storage per account | 500 MB | `MARINEDATA_QUOTA_UPLOAD_MB` |
-| Number of files per account | 200 | `MARINEDATA_QUOTA_DATASETS` |
-| Combined project size | 150 MB | `MARINEDATA_QUOTA_PROJECT_MB` |
-| Number of projects | 100 | `MARINEDATA_QUOTA_PROJECTS` |
-| Shared cache ceiling | 1 GB | `MARINEDATA_CACHE_MAX_MB` |
+| Profondeur, altitude | m | ft |
+| Distance | km | NM (milles nautiques) |
+| Surface | km² | NM² |
+| Vitesse de courant | m/s | kt (nœuds) |
+| Température | °C | °F |
 
-Quotas are computed by SQL aggregation, so they never drift out of sync; they
-are shown as bars in "My files" (`GET /api/auth/quota`), and going over returns
-a message that says what to do. Overwriting an existing project only counts the
-size difference.
+Le choix s'applique partout : règle de mesure, transect, profil vertical,
+légendes, infobulles, info-barre. Une valeur inattendue retombe sur le
+métrique sans casser l'affichage.
 
-**Housekeeping** runs at startup and then hourly: expired cache purged, oldest
-entries evicted if the ceiling is exceeded, orphaned files removed from disk.
+**Trois formats de coordonnées** également disponibles :
 
-### Tests and continuous integration
-
-63 tests at the time, covering: authentication and isolation between accounts,
-projects (GeoJSON round-trip, server-side summary, sharing and revocation),
-files and quotas, PDF report (all page types, degenerate cases, global
-extents), pure services (NetCDF conversions, vertical profile, WW3 parser, SAR,
-extent validation), migrations, and **static interface checks** that replay
-regressions already encountered: duplicate identifier, redefined function,
-non-existent DOM reference, `window.open` on an authenticated route, unreadable
-error handling, invalid Web Worker code.
-
-Two switches aimed at tests: `MARINEDATA_DISABLE_RATE_LIMIT=1` and
-`MARINEDATA_NO_TILES=1` (no basemap downloads).
-
-The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the linter and
-tests on Python 3.11 and 3.12, then the browser walkthrough in a dedicated job.
-
-## v21 — multi-criteria analysis
-
-The **🎯 Multi-criteria analysis** section: the tool that turns layers into an
-answer to "where should I look?".
-
-**Principle.** Every loaded dataset becomes a *criterion*: you set a target
-value (or a limit, or a set of accepted classes) and a weight. Each cell of the
-view gets a score from 0 to 100 % expressing how well it matches the requested
-profile, and the map renders it as a heatmap. This is a weighted overlay, the
-standard GIS method — the percentage measures a **match to the profile**, not a
-statistical probability.
-
-**Criteria detected automatically** from what is loaded:
-
-| Criterion | Type | Example |
-|---|---|---|
-| Depth | target ± tolerance | 651 m ± 80 m |
-| Seabed slope | maximum | ≤ 5° (computed from the bathymetry) |
-| Sediment type | accepted classes | Clay, Silt |
-| Water temperature | target ± tolerance | 2 °C ± 1.5 |
-| Wave height | maximum | ≤ 1.5 m |
-| Current speed | maximum | ≤ 0.3 m/s |
-| Cloud cover | maximum | ≤ 30 % |
-| Distance to markers | maximum | ≤ 10 km |
-| Imported score (heatmap) | target | uses your own score CSV |
-
-**Settings.** Grid resolution (40×40 to 160×160 — 25,600 cells computed in
-under 20 ms, all locally), and the combination mode:
-
-- **weighted mean** — a weak criterion is offset by the others;
-- **minimum** — one missed criterion eliminates the cell (strict search);
-- **product** — penalises deviations heavily without eliminating.
-
-Cells where a dataset is missing are not penalised: the criterion is simply
-neutralised locally, and a cell with no data at all stays transparent.
-
-**Outputs.** A dedicated legend with its own opacity slider, a list of the **5
-best cells** (click to fly there), a button to **drop them as markers**, a
-**CSV export** of `lat,lon,score` (reloadable as a heatmap), and a **page in
-the PDF report** listing the criteria and their weights in the footer.
-
-**Reproducibility.** Criteria, weights and mode are stored in the project. On
-reopening they are reapplied and the map recomputed identically — an analysis
-can be replayed, shared and argued about.
-
-## v20
-
-### 🌡 Vertical water-column profile
-
-The **🌡** toolbar button, then a click on a point at sea. The server queries
-HYCOM `ts3z` across **every depth level** and the panel plots temperature
-against depth, with a dotted marker at the main field's depth (651 m by
-default) and the value interpolated there. `GET /api/process/hycom-profile` —
-one point plus one date gives an immutable result, hence a 7-day cache.
-
-### 🔀 SAR change detection (two-date)
-
-After a scene search, two selectors **A** and **B** and a **🔀 Compare**
-button. The server reads both scenes **on exactly the same grid** (COG windows
-aligned on the intersection of the extents), stretches them with the same dB
-scale — otherwise the composite would lie — and returns an image where **red** =
-present in A only, **cyan** = present in B only, **grey** = unchanged. The
-percentage of pixels that varied by more than 3 dB is displayed.
-`GET /api/process/sar-change`, cached 30 days.
-
-### 🌊 Drift simulation
-
-In the **🧪 Analysis** section. Particles are advected hour by hour along the
-loaded HYCOM currents, from your markers (or the map centre if there are none),
-with a small initial spread that stands for positional uncertainty. The dashed
-green box is the envelope of final positions — the probable search area.
-Entirely local computation (bilinear interpolation of the current field), so
-instant and with no network call.
-
-### 🔥 Score heatmap
-
-Import a `lat,lon,score` CSV — the output of your own analysis engine — and
-each point becomes a disc whose size and colour follow the score (cool blue to
-bright red), with a value tooltip, opacity slider and min/max legend. The file
-is archived like the others, under type `scores`.
-
-### ▶ Temporal animation
-
-Choose the layer (currents / water temperature / waves) and a number of 3-hour
-steps: the time advances automatically and the layer reloads at each step. The
-server cache makes second passes instant. Toggle button for play/stop.
-
-### 📁 My files
-
-Lists the files archived on the server (type, name, size, date, extent) with
-**↺ reload** — the file goes back into the right layer without leaving the page
-— and **🗑 delete**. The `datasets` table finally stops being a passive
-archive.
-
-### 🔗 Read-only share link
-
-The **🔗 Share** button on the Projects card: pick a project, and a
-`/s/<token>` link is created and copied to the clipboard. The visitor opens the
-full map (every layer, markers, view) **with no account**, with a "read-only"
-banner. Revocable at any time (the `r` prefix in the selector): the link stops
-working immediately. The token is 24 random bytes, and no account data is
-exposed.
-
-### 📉 Enriched transect
-
-The bathymetric profile now also shows, along the same line: the **temperature
-curve** (red dashes, with its own stated scale) taken from the loaded scalar
-layer, and a **lithology band** in the colours of the soil types crossed.
-
-### Fixes shipped with v20
-
-| Defect | Effect before the fix |
+| Format | Exemple |
 |---|---|
-| `haversine()` redefined by the measuring tool with a different signature | **transect distance = NaN** since v17, profile and axes wrong |
-| `dlETOPO()` defined twice, the second through `window.open` | ETOPO download returned 401 (a new tab does not carry the token) |
-| `dlHYCOM()` likewise | HYCOM download returned 401 |
-| The transect's "sediments" label | overlapped the distance graduation |
+| Degrés décimaux | `37.0512°N, 137.2834°E` |
+| Degrés minutes secondes | `37°03'04.3"N 137°17'00.2"E` |
+| UTM | `53S 703047E 4102991N` |
 
-## v19 — fixes from the first automated test campaign
+La conversion UTM utilise une formulation de Karney simplifiée et gère les
+deux hémisphères (`38.5000°S, 73.5000°W` → `18H 630800E 5737641N`).
 
-This release fixed the defects found by a simulation campaign: a headless
-browser driving the real interface, a sweep of every endpoint, and edge cases.
+### 🧭 Prise en main guidée au premier lancement
 
-| # | Defect | Visible effect before the fix |
+À la première connexion, une carte d'accueil propose deux portes d'entrée :
+
+1. **Charger la démo** — jeu de données synthétique (bathymétrie 90×110,
+   courants, sédiments, un marqueur) centré sur la baie de Toyama, qui permet
+   d'essayer immédiatement le transect, la vue 3D, le rapport PDF et l'analyse
+   multicritère **sans dépendre du réseau**. Un bandeau jaune persistant
+   rappelle que ces données sont synthétiques et non réelles.
+2. **Visite guidée en 6 étapes** — surlignage successif de la recherche de
+   lieu, du téléchargement de bathymétrie, des couches datées, des outils
+   d'analyse, du rapport PDF et des projets. Bilingue, navigable dans les deux
+   sens, et rejouable à tout moment par le bouton `🧭`.
+
+L'accueil ne s'affiche qu'une fois (`md_tour_done`), mais reste accessible.
+
+### 🌊 Archive de hauteur de vagues — toute date
+
+La couche de vagues ne se limitait qu'aux prévisions NOAA WaveWatch III,
+soit une fenêtre de J à J+7. Elle accepte désormais **n'importe quelle date
+passée** grâce à une sélection de source automatique :
+
+| Date demandée | Source utilisée | En-tête `X-Data-Source` |
 |---|---|---|
-| 1 | PDF report capped at 8 pages server-side while the UI offered 11 | past 8 ticked layers, the whole report failed |
-| 2 | Error messages showing `[object Object]` | impossible to understand why an action had failed |
-| 3 | `case 'currents'` missing from project restoration | currents were **never** restored from a project |
-| 4 | Duplicate HTML id `oSC` (scalar opacity / currents) | the currents opacity slider could no longer be driven |
-| 5 | `validDepths` undefined in the transect profile | the end of the plot (max-depth marker, A/B markers, frame) was never drawn |
-| 6 | Measuring tool not mutually exclusive with transect mode | clicks captured by the ruler, transect blocked |
-| 7 | A 1-cell grid crashed the server (HTTP 500) | no report possible over a tiny area |
-| 8 | Unreadable SAR image → HTTP 500 | an opaque error instead of a clear message |
-| 9 | Overlapping PDF footers | unreadable text at the bottom of pages |
-| 10 | Inconsistent report page order | 3D in the middle, sediments after the markers |
-| 11 | `/api/history` called without a session | a 401 in the console on every load |
-| 12 | CSV labels, Overpass port names and marker names inserted as raw HTML | broken rendering and possible HTML injection |
-| 13 | `URL.revokeObjectURL` called immediately after the click | downloads sometimes interrupted |
-| 14 | Missing favicon | a 404 on every load |
-| 15 | Basemap selectors too narrow | the "Satellite" label truncated |
+| Hier et avant | Open-Meteo Marine (réanalyse) | `open-meteo-archive` |
+| Aujourd'hui, prévisions | NOAA WW3 via ERDDAP PacIOOS | `noaa-ww3` |
 
-Limits adjusted along the way: PDF report up to **14 pages** and **12
-generations per minute**, instead of 8 and 5.
+L'archive est interrogée sur une grille de 12×12 points couvrant l'emprise
+affichée, puis convertie au même format CSV que les autres couches scalaires —
+donc légende, opacité, animation temporelle, rapport PDF et analyse
+multicritère fonctionnent sans distinction de source. L'interface indique
+laquelle a répondu, dans le message de confirmation comme dans la légende.
+Les deux services sont gratuits et sans clé d'API.
+
+### Correctifs livrés avec la v24
+
+| Symptôme | Cause |
+|---|---|
+| L'export PNG pouvait être considéré comme terminé avant l'écriture du fichier | `canvas.toBlob` est asynchrone et `exportPNG` rendait la main sans attendre ; la fonction renvoie désormais une promesse |
+| Les dates restaient au format français quelle que soit la langue | locale `fr-FR` codée en dur en trois endroits |
+| Une seconde bascule de langue perdait le texte français d'origine | la collecte des nœuds repartait de zéro et mémorisait l'anglais comme original |
+| `fmtCoord` nouvellement ajoutée était masquée par une fonction homonyme | collision de noms, détectée par le test de non-redéfinition ; renommée `fmtLatLon` |
+| Un `var t` local masquait la fonction de traduction `t()` par *hoisting* | même piège corrigé dans `T()` et dans `fetchWaves` |
+
+Deux tests mal calibrés ont également été corrigés : le test de partage
+sauvegardait un projet vide (il validait donc un lien qui ne montrait rien),
+et le test de rechargement de fichier sélectionnait un fichier de sédiments
+pour vérifier la restauration de la bathymétrie.
+
+### Vérification
+
+```bash
+pip install -r requirements-dev.txt   # pytest, ruff, playwright
+pytest -q                             # 79 tests
+ruff check app tests
+```
+
+Les 16 nouveaux tests couvrent la densité du dictionnaire, l'absence de
+traduction morte, un seuil de couverture de 90 %, la présence des formateurs
+d'unités, l'absence de collision de noms, le caractère bilingue de la visite
+guidée, le convertisseur d'archive de vagues et le choix de source selon la
+date. Les simulations navigateur se rejouent dans les deux langues :
+
+```bash
+MD_LOCALE=en-US MD_FORCE_LANG=en python3 sim_full.py
+```
+
+---
+
+## Fondations multi-utilisateurs (v23)
+
+### Migrations de schéma (Alembic)
+
+Fini les « supprimez `data/marinedata.db` ». Au démarrage, l'application met la
+base au niveau du dernier schéma. Trois cas gérés :
+
+- base absente → création complète ;
+- base déjà suivie → application des migrations manquantes ;
+- **base créée avant Alembic** → adoption automatique (estampillage à la
+  révision initiale), sans perte de données.
+
+Après une modification de modèle :
+
+```bash
+python -m alembic revision --autogenerate -m "décrire le changement"
+python -m alembic upgrade head        # appliqué aussi au prochain démarrage
+```
+
+Un test (`tests/test_migrations.py`) échoue si un modèle change sans migration
+correspondante — c'est le garde-fou qui empêche la dérive de revenir.
+
+### Quotas par utilisateur et entretien automatique
+
+| Limite | Défaut | Variable d'environnement |
+|--------|--------|--------------------------|
+| Stockage des fichiers par compte | 500 Mo | `MARINEDATA_QUOTA_UPLOAD_MB` |
+| Nombre de fichiers par compte | 200 | `MARINEDATA_QUOTA_DATASETS` |
+| Taille cumulée des projets | 150 Mo | `MARINEDATA_QUOTA_PROJECT_MB` |
+| Nombre de projets | 100 | `MARINEDATA_QUOTA_PROJECTS` |
+| Plafond du cache partagé | 1 Go | `MARINEDATA_CACHE_MAX_MB` |
+
+Les quotas sont calculés par agrégation SQL (jamais désynchronisés), affichés
+en barres dans « Mes fichiers » (`GET /api/auth/quota`), et le dépassement
+renvoie un message qui dit quoi faire. Écraser un projet existant ne compte
+que la différence de taille.
+
+Un **entretien** tourne au démarrage puis toutes les heures : purge du cache
+expiré, éviction des entrées les plus anciennes si le plafond est dépassé,
+suppression des fichiers orphelins du disque.
+
+### Tests et intégration continue
+
+```bash
+pip install pytest ruff playwright && playwright install chromium
+pytest                 # tests unitaires et API (rapides, sans réseau)
+pytest -m ui           # parcours navigateur de bout en bout
+ruff check app tests   # linter
+```
+
+63 tests répartis en : authentification et isolation entre comptes, projets
+(aller-retour GeoJSON, résumé serveur, partage et révocation), fichiers et
+quotas, rapport PDF (tous les types de pages, cas dégénérés, emprises
+mondiales), services purs (conversions NetCDF, profil vertical, parseur WW3,
+SAR, validation d'emprise), migrations, et **contrôles statiques de
+l'interface** qui rejouent les régressions déjà rencontrées : identifiant
+dupliqué, fonction redéfinie, référence DOM inexistante, `window.open` sur une
+route authentifiée, gestion d'erreur illisible, code du Web Worker invalide.
+
+Deux interrupteurs destinés aux tests : `MARINEDATA_DISABLE_RATE_LIMIT=1` et
+`MARINEDATA_NO_TILES=1` (pas de téléchargement de fonds de carte).
+
+Le workflow GitHub Actions (`.github/workflows/ci.yml`) lance le linter et les
+tests sur Python 3.11 et 3.12, puis le parcours navigateur dans un job dédié.
+
+## Nouveautés de la v21 — Analyse multicritère
+
+Section **🎯 Analyse multicritère** : l'outil qui transforme les couches en
+réponse à la question « où chercher ? ».
+
+**Principe.** Chaque donnée chargée devient un *critère* : vous fixez une valeur
+cible (ou une limite, ou des classes acceptées) et un poids. Chaque cellule de
+la vue reçoit un score de 0 à 100 % exprimant sa correspondance au profil
+demandé, et la carte s'affiche en heatmap. C'est une analyse multicritère
+pondérée (*weighted overlay*), la méthode standard des SIG — le pourcentage
+mesure une **correspondance au profil**, pas une probabilité statistique.
+
+**Critères détectés automatiquement** selon ce qui est chargé :
+
+| Critère | Type | Exemple |
+|---------|------|---------|
+| Profondeur | cible ± tolérance | 651 m ± 80 m |
+| Pente du fond | maximum | ≤ 5° (calculée depuis la bathymétrie) |
+| Type de sédiment | classes acceptées | Clay, Silt |
+| T° de l'eau | cible ± tolérance | 2 °C ± 1,5 |
+| Hauteur de vagues | maximum | ≤ 1,5 m |
+| Vitesse du courant | maximum | ≤ 0,3 m/s |
+| Couverture nuageuse | maximum | ≤ 30 % |
+| Distance aux marqueurs | maximum | ≤ 10 km |
+| Score importé (heatmap) | cible | reprend votre CSV de scores |
+
+**Réglages.** Finesse de la grille (40×40 à 160×160 — 25 600 cellules calculées
+en moins de 20 ms, tout est local), et mode de combinaison :
+
+- **moyenne pondérée** — un critère faible est compensé par les autres ;
+- **minimum** — un critère raté élimine la cellule (recherche stricte) ;
+- **produit** — pénalise fortement les écarts, sans éliminer.
+
+Les cellules où une donnée manque ne sont pas pénalisées : le critère est
+simplement neutralisé localement, et une cellule sans aucune donnée reste
+transparente.
+
+**Sorties.** Légende dédiée avec son curseur d'opacité, liste des **5 meilleures
+cellules** (clic → la carte s'y rend), bouton pour les **poser en marqueurs**,
+**export CSV** `lat,lon,score` (rechargeable comme heatmap), et une **page dans
+le rapport PDF** qui liste les critères et leurs poids en pied de page.
+
+**Reproductibilité.** Les critères, leurs poids et le mode sont enregistrés dans
+le projet. À la réouverture, ils sont réappliqués et la carte est recalculée à
+l'identique — une analyse se rejoue, se partage et se discute.
+
+## Nouveautés de la v20
+
+### 🌡 Profil vertical de la colonne d'eau
+Bouton **🌡** de la barre d'outils → mode actif, puis clic sur un point en mer.
+Le serveur interroge HYCOM `ts3z` sur **tous les niveaux de profondeur** et le
+panneau trace température en fonction de la profondeur, avec un repère pointillé
+à la profondeur du champ principal (651 m par défaut) et la valeur interpolée à
+cette profondeur. `GET /api/process/hycom-profile` — un point + une date =
+résultat immuable, donc cache 7 jours.
+
+### 🔀 Détection de changement SAR (bi-date)
+Après une recherche de scènes, deux sélecteurs **A** et **B** et le bouton
+**🔀 Comparer**. Le serveur lit les deux scènes **sur exactement la même grille**
+(fenêtres COG alignées sur l'intersection des emprises), les étire avec la même
+échelle dB — sinon le composite mentirait — et renvoie une image où :
+**rouge** = présent sur A seule · **cyan** = présent sur B seule · **gris** =
+inchangé. Le pourcentage de pixels ayant varié de plus de 3 dB est affiché.
+`GET /api/process/sar-change`, cache 30 jours.
+
+### 🌊 Simulation de dérive
+Section **🧪 Analyse**. Des particules sont advectées heure par heure le long des
+courants HYCOM chargés, depuis vos marqueurs (ou le centre de la carte si aucun),
+avec une petite dispersion initiale qui matérialise l'incertitude de position.
+Le cadre vert en pointillés est l'enveloppe des positions finales — la zone de
+recherche probable. Calcul entièrement local (interpolation bilinéaire du champ
+de courants), donc instantané et sans appel réseau.
+
+### 🔥 Heatmap de scores
+Importez un CSV `lat,lon,score` (la sortie de votre moteur d'analyse) : chaque
+point devient un disque dont la taille et la couleur suivent le score
+(bleu froid → rouge vif), avec infobulle de valeur, curseur d'opacité et
+légende min/max. Le fichier est archivé comme les autres (type `scores`).
+
+### ▶ Animation temporelle
+Choisissez la couche (courants / T° de l'eau / vagues) et un nombre de pas de
+3 h : l'heure avance automatiquement et la couche se recharge à chaque pas. Le
+cache serveur rend les secondes lectures instantanées. Bouton bascule
+lecture/arrêt.
+
+### 📁 Mes fichiers
+Liste les fichiers archivés sur le serveur (type, nom, taille, date, emprise)
+avec **↺ recharger** — le fichier repart dans la bonne couche sans quitter la
+page — et **🗑 supprimer**. La table `datasets` cesse enfin d'être une archive
+passive.
+
+### 🔗 Lien de partage en lecture seule
+Bouton **🔗 Partager** de la carte Projets : choisissez un projet, un lien
+`/s/<jeton>` est créé et copié dans le presse-papier. Le visiteur ouvre la carte
+complète (toutes les couches, marqueurs, vue) **sans compte**, avec un bandeau
+« lecture seule ». Révocable à tout moment (préfixe `r` dans le sélecteur) :
+le lien cesse immédiatement de fonctionner. Jeton de 24 octets aléatoires,
+aucune donnée de compte exposée.
+
+### 📉 Transect enrichi
+Le profil bathymétrique affiche désormais aussi, le long du même tracé :
+la **courbe de température** (pointillés rouges, échelle propre indiquée) issue
+de la couche scalaire chargée, et une **bande de lithologie** aux couleurs des
+types de sol traversés.
+
+### Correctifs livrés avec la v20
+
+| Anomalie | Effet avant correction |
+|----------|------------------------|
+| `haversine()` redéfinie par la règle de mesure avec une autre signature | **distance du transect = NaN** depuis la v17, profil et axes faussés |
+| `dlETOPO()` définie deux fois, la seconde via `window.open` | téléchargement ETOPO en 401 (le jeton n'est pas transmis par un nouvel onglet) |
+| `dlHYCOM()` idem | téléchargement HYCOM en 401 |
+| Libellé « sédiments » du transect | chevauchait la graduation des distances |
+
+## Correctifs de la v19 (campagne de tests automatisés)
+
+Cette version corrige les anomalies trouvées par une campagne de simulation
+(navigateur headless pilotant l'interface réelle + balayage de tous les
+endpoints + cas limites) :
+
+| # | Anomalie | Effet visible avant correction |
+|---|----------|-------------------------------|
+| 1 | Rapport PDF plafonné à 8 pages côté serveur alors que l'UI en propose 11 | au-delà de 8 couches cochées, échec total du rapport |
+| 2 | Messages d'erreur affichant `[object Object]` | impossible de comprendre pourquoi une action échouait |
+| 3 | `case 'currents'` absent dans la restauration de projet | les courants n'étaient **jamais** restaurés depuis un projet |
+| 4 | ID HTML `oSC` dupliqué (opacité scalaire / courants) | le curseur d'opacité des courants n'était plus pilotable |
+| 5 | `validDepths` non défini dans le profil de transect | fin du tracé (repère de profondeur max, repères A/B, cadre) jamais dessinée |
+| 6 | Règle de mesure non exclusive du mode transect | clics capturés par la règle, transect bloqué |
+| 7 | Grille de 1 cellule → plantage serveur (HTTP 500) | rapport impossible sur une zone minuscule |
+| 8 | Image SAR illisible → HTTP 500 | erreur opaque au lieu d'un message clair |
+| 9 | Pieds de page du PDF qui se chevauchaient | texte illisible en bas des pages |
+| 10 | Ordre des pages du rapport incohérent | 3D au milieu, sédiments après les marqueurs |
+| 11 | `/api/history` appelé sans session | erreur 401 dans la console à chaque chargement |
+| 12 | Libellés CSV, noms de ports (Overpass) et de marqueurs insérés en HTML brut | affichage cassé et injection HTML possible |
+| 13 | `URL.revokeObjectURL` immédiat après le clic | téléchargements parfois interrompus |
+| 14 | Favicon absente | 404 à chaque chargement |
+| 15 | Sélecteurs de fond de carte trop étroits | libellé « Satellite » tronqué |
+
+Limites ajustées au passage : rapport PDF **14 pages** maximum et **12
+générations/minute** (au lieu de 8 et 5).
+
+### Reproduire les tests
+
+Ces correctifs sont désormais couverts par la suite de tests livrée avec le
+dépôt (voir « Tests et intégration continue ») :
+
+```bash
+pip install -r requirements-dev.txt
+playwright install chromium     # uniquement pour les tests d'interface
+pytest -q                       # 79 tests
+pytest -q -m ui                 # tests pilotant un vrai navigateur
+```
+
+La méthode reste la même : lancer le serveur, piloter l'interface avec
+Playwright en injectant des grilles synthétiques, et comparer l'état
+avant/après un aller-retour de projet. Les simulations acceptent
+`MD_LOCALE` et `MD_FORCE_LANG` pour rejouer chaque parcours en anglais.
