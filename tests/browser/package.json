@@ -1,0 +1,9 @@
+{
+  "name": "marinedata-browser-tests",
+  "private": true,
+  "description": "Bibliothèques servies localement aux simulations, pour tester sans réseau.",
+  "dependencies": {
+    "leaflet": "^1.9.4",
+    "three": "^0.160.0"
+  }
+}
